@@ -62,7 +62,11 @@ Atorage 是**原子化的存储管理工具**：
 | §4 | 事件可靠性 | set/del/external 必发，不丢不重，self 发起方忽略，载荷带 source | peek 砍后 change 是唯一同步源 |
 | §5 | 修饰器 | 保留 `withXxx` 修饰器风格 | 配置层也可组合 |
 | §5 | 命名规则 | `xxxDriver`=driver、`xxx()`=插件/增强器、`withXxx()`=修饰器 | 每类专属命名 |
-| §5 | 两类插件 | 保留值层 + driver 增强两种，导入路径区分 | 无真实跨层能力，统一无收益反增复杂 |
+| §5 | 两类插件 | 保留值层 + driver 增强两种，导入路径区分；PluginPack/withPack 砍掉 | 无真实跨层能力，统一无收益反增复杂 |
+| 审阅 | composeDriver 顺序 | 顺序敏感不自动排序，用户自负 | enhancer 顺序本质是嵌套层次，非同层可排序 |
+| 审阅 | fallbackDriver.subscribe | self 信号跟 active driver，external 聚合全部子 driver，去重 | 降级切换后 self 源跟着切，external 始终全听 |
+| 审阅 | beforeRead 短路 | 默认不短路走 I/O；返回非 undefined 则短路（受控 escape hatch） | Q1 从绝对保证放宽为默认保证+插件可覆盖 |
+| 审阅 | ttl 过期事件 | 默认 lazy 不发事件；deleteOnExpire 选项主动清理+发 delete | 过期是读时判定，发 delete 会误导订阅者 |
 
 ## 5. 架构总览
 
@@ -94,7 +98,7 @@ atom 实体的客观生命周期点：
 |---|---|---|---|
 | `beforeWrite` | 收到值、落盘前 | `(value, ctx)` | 改值、校验抛错、调度延后 |
 | `afterWrite` | 落盘成功后 | `(value, ctx)` | 观察 |
-| `beforeRead` | 读 driver 前 | `(ctx)` | 只观察，**不短路**（保证 get 永远 I/O） |
+| `beforeRead` | 读 driver 前 | `(ctx)` | 默认只观察；**受控短路**：返回非 undefined 值则跳过 driver+afterRead |
 | `afterRead` | 读 driver 后、返回前 | `(raw, ctx)` | 改值、转换、迁移 |
 | `beforeDelete` | 删 driver 前 | `(ctx)` | 观察/拦截 |
 | `afterDelete` | 删 driver 后 | `(ctx)` | 观察 |
@@ -102,11 +106,19 @@ atom 实体的客观生命周期点：
 
 **全事件式，不分两类。** 同钩子多插件按 `priority` 排序（默认 0）。
 
+### 6.2 beforeRead 的受控短路
+
+默认行为：`beforeRead` 只观察，不返回值 → get 走 I/O（Q1 作为默认保证成立）。
+
+**受控 escape hatch**：`beforeRead` 返回非 undefined 值 → 跳过 driver 读 + 跳过 afterRead，直接返回该值。这是给非缓存高级场景（离线兜底、权限条件读等）的口子，插件作者自负（值可能 stale）。
+
+**不等于缓存归 atom 层**——缓存仍归 driver 层 `cache()`（driver 自管失效最对）。beforeRead 短路不是缓存机制，是高级覆盖能力。Q1 从"绝对保证"放宽为"默认保证 + 插件可覆盖"。
+
 ### 6.2 插件如何在钩子上实现（不为插件打点命名）
 
 - **compress/encrypt**：订阅 `beforeWrite`（变换）+ `afterRead`（还原），插件作者自己保证对称。
 - **versioned**：订阅 `afterRead` 检查版本，迁移后要写回就显式调 `atom.set()`（自然发事件，无 writeback）。
-- **ttl**：订阅 `beforeWrite`（存 exp 进 meta）+ `afterRead`（检查过期，过期返回 undefined 或调 `atom.del()`）。
+- **ttl**：订阅 `beforeWrite`（存 exp 进 meta）+ `afterRead`（检查过期）。过期时 afterRead 返回 undefined（get 返回"不存在"），**默认不发事件**（driver 里数据还在，发 delete 会误导）。要主动清理+通知，用 `deleteOnExpire` 选项（调 del，发 delete）——默认 lazy。
 - **validate**：订阅 `beforeWrite`，校验失败抛错。
 - **debounce**：订阅 `beforeWrite`，拦截调度。
 - **lock**：订阅 `beforeWrite`，加锁。
@@ -159,7 +171,17 @@ function fallbackDriver(drivers: Driver[]): Driver
 
 **不切回的理由**：降级写副 driver 的值，主 driver 恢复后没同步——切回会读到旧值。本次生命周期固定在 active driver，一致性有保证。新页面靠版本号选最新解决跨生命周期一致性。
 
-### 7.3 driver 增强（composeDriver + 增强）
+### 7.3 fallbackDriver.subscribe 的降级切换逻辑
+
+fallbackDriver 实现 Driver 接口的 subscribe，按信号来源分别处理：
+
+- **self 信号只来自 active driver**——本进程只写 active，set/del 触发的 self 信号源跟着 active 走。降级切换 active 后，下次 self 信号自动从新 active 发出。
+- **external 信号聚合所有子 driver**——即使 active 是 idb，ls 的 storage event 也要听（别的 tab 可能写 ls）。fallbackDriver 同时订阅所有子 driver 的 external 信号，任一发出就转发给上层。
+- **去重**：同一 (key, op, source) 短时间内去重，避免多个子 driver 同时发信号导致重复通知。
+
+这样 atom 订阅 fallbackDriver.subscribe 即可，不感知降级链内部结构。
+
+### 7.4 driver 增强（composeDriver + 增强）
 
 ```ts
 function composeDriver(base: Driver, ...enhancers: ((d: Driver) => Driver)[]): Driver
@@ -174,14 +196,17 @@ const store = composeDriver(
   cache(),
   crossTab('app-channel'),
 )
+// 等价于 crossTab(cache(retry(fallbackDriver(...))))
 ```
+
+**顺序语义（顺序敏感，不自动排序）**：enhancer 的数组顺序即包装顺序，等价于函数嵌套。顺序敏感——`cache(retry(base))`（缓存命中不重试）≠ `retry(cache(base))`（重试后才缓存）。**用户自负顺序，系统不自动排序**（与值层插件的 priority 自动排序不同——driver 增强器的顺序本质是嵌套层次，不是同层可排序项）。
 
 内置增强（`atorage/drivers/enhancers`）：
 - `crossTab(channel)` —— 包装 driver，set/del 后向 BroadcastChannel 广播 `{key, op}`，监听 BC 转 external 信号。跨 tab 通知 opt-in。
 - `cache()` —— 包装 driver，I/O 缓存，driver 自己管失效。
 - `retry()` / `withQuotaGuard()` —— 未来扩展。
 
-### 7.4 跨 tab 一致性的真实约束
+### 7.5 跨 tab 一致性的真实约束
 
 - 基础 driver 不保证跨 tab。要跨 tab 一致，链里要么有天然 external 信号的 driver（localStorage 的 storage event），要么给无信号 driver（idb）挂 `crossTab`。
 - 降级跨 tab 同步问题：tab1 降级写 ls，tab2 的 idb 活着。靠 ls 的 external 信号（storage event）通知 tab2，tab2 get 读 driver（fallback 会试 idb 再试 ls，从 ls 读到）。但 tab2 写 idb 时 tab1 收不到（idb 无 external 信号）——需要 tab2 也接 crossTab 增强。**文档讲清：跨 tab 一致需要相关 tab 都接同信道。**
@@ -304,7 +329,6 @@ type AtomModifier<T> = (config: AtomConfig<T>) => AtomConfig<T>
 withDriver(driver: Driver)
 withScope(scope: Scope)
 withPlugins(...plugins: AtomPlugin[])
-withPack(pack: PluginPack)               // 插件组（后续细化）
 
 // ── 值层插件 ──────────────────────────────────────
 interface AtomPlugin<T = any> {
@@ -312,7 +336,7 @@ interface AtomPlugin<T = any> {
   priority?: number                       // 同钩子内排序，默认 0
   beforeWrite?(value: T, ctx: WriteCtx): T | void | Promise<T | void>
   afterWrite?(value: T, ctx: WriteCtx): void | Promise<void>
-  beforeRead?(ctx: ReadCtx): void | Promise<void>          // 不短路，只观察
+  beforeRead?(ctx: ReadCtx): T | undefined | void | Promise<T | undefined | void>   // 默认观察；返回非 undefined 则短路 driver+afterRead
   afterRead?(raw: T | undefined, ctx: ReadCtx): T | undefined | Promise<T | undefined>
   beforeDelete?(ctx: DelCtx): void | Promise<void>
   afterDelete?(ctx: DelCtx): void | Promise<void>
@@ -376,12 +400,6 @@ class AtomDisposedError extends Error {}
 interface AtomChangeEventDetail<T> {
   value: T | undefined
   source: 'self' | 'external'
-}
-
-// ── 插件组（跨层打包，后续细化） ──────────────────
-interface PluginPack {
-  atom?: AtomPlugin[]
-  driver?: (d: Driver) => Driver
 }
 
 // ── utils（保留）─────────────────────────────────
@@ -461,12 +479,12 @@ session.dispose({ destroyAtoms: true })            // 注销 + 销毁 atom
 
 ## 13. 后续待决（实现阶段细化）
 
-1. **插件组（PluginPack）具体结构**——`withPack` 修饰器如何把 pack 的 atom 部分挂值层、driver 部分包装 driver。当前无真实跨层能力，登记为先。
-2. **钩子调度的内部实现**——是否用洋葱兜底，由实现决定，对外是钩子模型。
-3. **fallbackDriver 的版本号原子性**——并发 set 时版本号自增如何保证原子（per-atom 串行？还是 driver 内部锁？）。
-4. **crossTab 的 channel 命名冲突**——多应用共存时的信道隔离策略。
-5. **change 事件去重的具体窗口**——按 (key, op) 去重的时间窗口实现。
-6. **IDB driver 的 schema 升级**——与值层 versioned 的关系（数据版本 vs backend schema）。
+1. **钩子调度的内部实现**——是否用洋葱兜底，由实现决定，对外是钩子模型。
+2. **fallbackDriver 的版本号原子性**——并发 set 时版本号自增如何保证原子（per-atom 串行？还是 driver 内部锁？）。
+3. **crossTab 的 channel 命名冲突**——多应用共存时的信道隔离策略。
+4. **change 事件去重的具体窗口**——按 (key, op) 去重的时间窗口实现。
+5. **IDB driver 的 schema 升级**——与值层 versioned 的关系（数据版本 vs backend schema）。
+6. **ttl 过期的事件语义**——过期是读时判定（lazy），**默认不发 delete 也不发 change 事件**（driver 里数据还在，发 delete 会让订阅者误以为数据被删）。要主动清理+通知，用 ttl 插件的 `deleteOnExpire` 选项（调 del，发 delete）——默认 lazy 不发事件。
 
 ## 14. Breaking Changes（对 v0.0.4）
 
@@ -496,4 +514,5 @@ session.dispose({ destroyAtoms: true })            // 注销 + 销毁 atom
 - **§2**：fallbackDriver 是独立 driver（非增强器）+ 版本号选最新 + 降级不切回；composeDriver 解决嵌套丑。
 - **§3**：meta 按插件名命名空间隔离。
 - **§4**：scope 管 atom 不碰 driver；错误模型分离；事件可靠性保证。
-- **§5**：保留修饰器；命名规则统一（xxxDriver / xxx() / withXxx()）；两类插件用导入路径区分。
+- **§5**：保留修饰器；命名规则统一（xxxDriver / xxx() / withXxx()）；两类插件用导入路径区分；PluginPack/withPack 砍掉（YAGNI，无真实跨层能力）。
+- **审阅补充**：composeDriver enhancer 顺序敏感不自动排序；fallbackDriver.subscribe 降级切换逻辑（self 跟 active、external 聚合全部）；beforeRead 受控短路 escape hatch；ttl 过期默认 lazy 不发事件。
