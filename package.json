@@ -27,6 +27,16 @@
         "default": "./dist/drivers/index.cjs"
       }
     },
+    "./enhancers": {
+      "import": {
+        "types": "./dist/enhancers/index.d.ts",
+        "default": "./dist/enhancers/index.mjs"
+      },
+      "require": {
+        "types": "./dist/enhancers/index.d.cts",
+        "default": "./dist/enhancers/index.cjs"
+      }
+    },
     "./utils": {
       "import": {
         "types": "./dist/utils/index.d.ts",
