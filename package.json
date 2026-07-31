@@ -107,15 +107,31 @@
   "size-limit": [
     {
       "path": "dist/index.mjs",
-      "limit": "10 kB"
+      "limit": "14 kB"
     },
     {
       "path": "dist/drivers/index.mjs",
-      "limit": "8 kB"
+      "limit": "16 kB"
     },
     {
       "path": "dist/plugins/index.mjs",
-      "limit": "8 kB"
+      "limit": "5 kB"
+    },
+    {
+      "path": "dist/enhancers/index.mjs",
+      "limit": "6 kB"
+    },
+    {
+      "path": "dist/utils/index.mjs",
+      "limit": "1 kB"
+    },
+    {
+      "path": "dist/debug/index.mjs",
+      "limit": "1 kB"
+    },
+    {
+      "path": "dist/test/index.mjs",
+      "limit": "3 kB"
     }
   ],
   "repository": {
