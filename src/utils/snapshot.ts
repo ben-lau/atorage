@@ -1,15 +1,18 @@
-import type { Driver } from '../types';
+import type { Driver, Raw } from '../types';
 
 export interface SnapshotOptions {
   driver: Driver;
   prefix?: string;
 }
 
-export async function snapshot(options: SnapshotOptions): Promise<Record<string, unknown>> {
-  const keys = await options.driver.keys(options.prefix);
-  const result: Record<string, unknown> = {};
+export async function snapshot(options: SnapshotOptions): Promise<Record<string, Raw>> {
+  const keys = (await options.driver.keys?.(options.prefix)) ?? [];
+  const result: Record<string, Raw> = {};
   for (const key of keys) {
-    result[key] = await options.driver.get(key);
+    const raw = await options.driver.get(key);
+    if (raw !== undefined) {
+      result[key] = raw;
+    }
   }
   return result;
 }
