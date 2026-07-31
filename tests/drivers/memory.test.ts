@@ -32,7 +32,7 @@ test('keys returns all keys', async () => {
   const d = memoryDriver();
   await d.set('a', { $v: 1 });
   await d.set('b', { $v: 2 });
-  const keys = await d.keys();
+  const keys = await d.keys!();
   expect(keys.sort()).toEqual(['a', 'b']);
 });
 
@@ -41,7 +41,7 @@ test('keys with prefix filters', async () => {
   await d.set('user:1', { $v: 1 });
   await d.set('user:2', { $v: 2 });
   await d.set('session:1', { $v: 3 });
-  const keys = await d.keys('user:');
+  const keys = await d.keys!('user:');
   expect(keys.sort()).toEqual(['user:1', 'user:2']);
 });
 

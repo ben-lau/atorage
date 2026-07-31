@@ -171,13 +171,18 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     const metaStore: Record<string, Record<string, unknown>> = {};
 
     // beforeWrite — may transform the value (chain through plugins).
-    let currentValue = value;
+    let currentValue: T = value;
     for (const plugin of this._plugins) {
       if (!plugin.beforeWrite) continue;
       const ctx = this._writeCtx(plugin.name, metaStore, errors, currentValue);
       const result = await plugin.beforeWrite(currentValue, ctx);
       if (result !== undefined) {
-        currentValue = result as T;
+        // `result` is `T | void`; the `!== undefined` guard proves it is a real
+        // value, but TS cannot narrow `void` out against an unconstrained
+        // generic `T` (strict `T & ({} | null)` check). Reassign through an
+        // explicitly-`T`-typed binding so the cast is honest and local.
+        const next: T = result as unknown as T;
+        currentValue = next;
       }
     }
 
