@@ -74,6 +74,11 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
   private _driverUnsub: (() => void) | null = null;
   // self-echo protection counter (spec §7.1) — see class doc.
   private _selfWrites = 0;
+  // debounce state (spec §9.4: deferWrite schedules a delayed set that writes
+  // directly to the driver, bypassing the plugin pipeline to avoid re-entrancy).
+  private _debouncedTimer: ReturnType<typeof setTimeout> | null = null;
+  private _debouncedValue: T | null = null;
+  private _debouncedMeta: Record<string, Record<string, unknown>> | null = null;
 
   constructor(key: string, ...modifiers: AtomModifier<T>[]) {
     super();
@@ -172,20 +177,35 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     const errors: Error[] = [];
     const metaStore: Record<string, Record<string, unknown>> = {};
 
+    // Shared deferred-write state (spec §9.4). Any plugin may call
+    // ctx.deferWrite(ms) in beforeWrite to request a delayed driver write
+    // that bypasses the immediate write. Multiple calls coalesce — the last
+    // value + ms win.
+    let deferredMs: number | null = null;
+    const deferredState = {
+      deferWrite: (ms: number) => {
+        deferredMs = ms;
+      },
+    };
+
     // beforeWrite — may transform the value (chain through plugins).
     let currentValue: T = value;
     for (const plugin of this._plugins) {
       if (!plugin.beforeWrite) continue;
-      const ctx = this._writeCtx(plugin.name, metaStore, errors, currentValue);
+      const ctx = this._writeCtx(plugin.name, metaStore, errors, currentValue, deferredState);
       const result = await plugin.beforeWrite(currentValue, ctx);
       if (result !== undefined) {
-        // `result` is `T | void`; the `!== undefined` guard proves it is a real
-        // value, but TS cannot narrow `void` out against an unconstrained
-        // generic `T` (strict `T & ({} | null)` check). Reassign through an
-        // explicitly-`T`-typed binding so the cast is honest and local.
         const next: T = result as unknown as T;
         currentValue = next;
       }
+    }
+
+    // If any plugin requested a deferred write, skip the immediate driver
+    // write and schedule a direct write after ms (spec §9.4). This bypasses
+    // the plugin pipeline to avoid re-entrancy.
+    if (deferredMs !== null) {
+      this._scheduleDebouncedSet(currentValue, metaStore, deferredMs, errors);
+      return;
     }
 
     // Write to the driver. The counter guards the synchronous self-signal the
@@ -202,7 +222,7 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     // block), so it propagates and the change event below is skipped.
     for (const plugin of this._plugins) {
       if (!plugin.afterWrite) continue;
-      const ctx = this._writeCtx(plugin.name, metaStore, errors, currentValue);
+      const ctx = this._writeCtx(plugin.name, metaStore, errors, currentValue, undefined);
       await plugin.afterWrite(currentValue, ctx);
     }
 
@@ -250,6 +270,15 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
+
+    // Cancel any pending debounced write — a disposed atom must never
+    // fire a late write to the driver (spec §9.4).
+    if (this._debouncedTimer) {
+      clearTimeout(this._debouncedTimer);
+      this._debouncedTimer = null;
+    }
+    this._debouncedValue = null;
+    this._debouncedMeta = null;
 
     // Stop receiving driver signals — a disposed atom must not wake on peer
     // writes (and must not double-del via a late signal).
@@ -324,6 +353,7 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     store: Record<string, Record<string, unknown>>,
     errors: Error[],
     value: T,
+    deferredState?: { deferWrite: (ms: number) => void },
   ): WriteCtx<T> {
     return {
       key: this.key,
@@ -344,13 +374,20 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
           void this.set(v);
         }, 0);
       },
-      // fire-and-forget — must not be awaited by plugins (spec §9.4). Captures the
-      // value of the in-flight set; debounce uses this to coalesce delayed writes.
-      deferWrite: (ms: number) => {
-        setTimeout(() => {
-          void this.set(value);
-        }, ms);
-      },
+      // fire-and-forget — must not be awaited by plugins (spec §9.4).
+      // When called via the shared deferredState, it signals the set() method
+      // to skip the immediate driver write and instead schedule a delayed
+      // direct write via _scheduleDebouncedSet.
+      deferWrite: deferredState
+        ? (ms: number) => deferredState.deferWrite(ms)
+        : (ms: number) => {
+            // Fallback: schedule a full set() call (used outside the shared
+            // deferred scope, e.g., afterWrite — should be rare). This path
+            // re-enters the plugin pipeline; callers must ensure it's safe.
+            setTimeout(() => {
+              void this.set(value);
+            }, ms);
+          },
     };
   }
 
@@ -390,6 +427,43 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
       }
       this._dispatcher.dispatchError(err);
     }
+  }
+
+  /**
+   * Schedule a debounced write (spec §9.4). Writes directly to the driver
+   * bypassing the plugin pipeline to avoid re-entrancy. Coalesces multiple
+   * calls — only the latest value is written after the last call's delay.
+   */
+  private _scheduleDebouncedSet(
+    value: T,
+    metaStore: Record<string, Record<string, unknown>>,
+    ms: number,
+    errors: Error[],
+  ): void {
+    this._debouncedValue = value;
+    this._debouncedMeta = metaStore;
+
+    if (this._debouncedTimer) clearTimeout(this._debouncedTimer);
+    this._debouncedTimer = setTimeout(async () => {
+      this._debouncedTimer = null;
+      if (this._disposed || this._debouncedValue === null) return;
+
+      const v = this._debouncedValue;
+      const m = this._debouncedMeta!;
+      this._debouncedValue = null;
+      this._debouncedMeta = null;
+
+      const raw = wrap(v, m);
+      this._selfWrites++;
+      try {
+        await this._requireDriver().set(this.key, raw);
+      } finally {
+        this._selfWrites--;
+      }
+      if (this._disposed) return;
+      this._dispatcher.dispatchChange(v, 'self');
+      this._emitCollected(errors);
+    }, ms);
   }
 
   /**
