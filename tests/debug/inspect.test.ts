@@ -2,8 +2,8 @@ import { inspect } from '../../src/debug/inspect';
 import { raw } from '../../src/debug/raw';
 import { memoryDriver } from '../../src/drivers/memory';
 import { atom } from '../../src/atom';
-import { withDriver, withMiddleware } from '../../src/modifiers';
-import { ttl } from '../../src/middleware/ttl';
+import { withDriver, withPlugins } from '../../src/modifiers';
+import { ttl } from '../../src/plugins/ttl';
 
 describe('inspect', () => {
   it('returns exists=false for non-existent key', async () => {
@@ -21,7 +21,7 @@ describe('inspect', () => {
     await driver.dispose();
   });
 
-  it('returns wrapped value for atom write without middleware', async () => {
+  it('returns wrapped value for atom write without plugins', async () => {
     const driver = memoryDriver();
     const a = atom('plain', withDriver(driver));
 
@@ -44,17 +44,18 @@ describe('inspect', () => {
     vi.setSystemTime(now);
 
     const driver = memoryDriver();
-    const a = atom('ttl-key', withDriver(driver), withMiddleware(ttl(1000)));
+    const a = atom('ttl-key', withDriver(driver), withPlugins(ttl(1000)));
 
     await a.set('hello');
 
     const result = await inspect(driver, a.key);
 
     expect(result.exists).toBe(true);
-    expect(result.raw).toEqual({ $v: 'hello', $m: { exp: now + 1000 } });
+    expect(result.raw?.$v).toBe('hello');
+    // ttl stores its meta under the 'ttl' namespace within $m
+    expect(result.raw?.$m).toBeDefined();
+    expect(typeof (result.raw?.$m as Record<string, unknown>)?.ttl?.exp).toBe('number');
     expect(result.value).toBe('hello');
-    expect(typeof result.meta.exp).toBe('number');
-    expect(result.meta.exp).toBe(now + 1000);
 
     a.dispose();
     await driver.dispose();

@@ -140,14 +140,16 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     Object.assign(metaStore, meta);
 
     // afterRead — observers/transformers, may rewrite the value.
+    // The result is always assigned to currentValue. Plugins that only
+    // observe MUST return raw (or the current value) to avoid clobbering
+    // it (i.e. `return raw` in afterRead). A plugin may return undefined
+    // to signal "this value should be treated as not found" (e.g. TTL
+    // expiry, spec §6.2).
     let currentValue = value as T | undefined;
     for (const plugin of this._plugins) {
       if (!plugin.afterRead) continue;
       const ctx = this._readCtx(plugin.name, metaStore, errors);
-      const transformed = await plugin.afterRead(currentValue, ctx);
-      if (transformed !== undefined) {
-        currentValue = transformed as T | undefined;
-      }
+      currentValue = (await plugin.afterRead(currentValue, ctx)) as T | undefined;
     }
 
     this._emitCollected(errors);
