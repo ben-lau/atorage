@@ -27,16 +27,6 @@
         "default": "./dist/drivers/index.cjs"
       }
     },
-    "./middleware": {
-      "import": {
-        "types": "./dist/middleware/index.d.ts",
-        "default": "./dist/middleware/index.mjs"
-      },
-      "require": {
-        "types": "./dist/middleware/index.d.cts",
-        "default": "./dist/middleware/index.cjs"
-      }
-    },
     "./utils": {
       "import": {
         "types": "./dist/utils/index.d.ts",
@@ -102,10 +92,6 @@
     {
       "path": "dist/drivers/index.mjs",
       "limit": "8 kB"
-    },
-    {
-      "path": "dist/middleware/index.mjs",
-      "limit": "10 kB"
     }
   ],
   "repository": {
