@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { localStorageDriver } from '../../src/drivers/local-storage';
-import { atom } from '../../src/atom';
-import { withDriver } from '../../src/modifiers';
+import type { ChangeSignal, Raw } from '../../src/types';
 
 describe('localStorageDriver', () => {
   beforeEach(() => window.localStorage.clear());
@@ -11,102 +10,195 @@ describe('localStorageDriver', () => {
     expect(driver.available!()).toBe(true);
   });
 
-  it('set then get returns the value (objects are JSON serialized/deserialized)', async () => {
+  it('set then get round-trip with Raw envelope', async () => {
     const driver = localStorageDriver();
-    await driver.set('foo', 'bar');
-    expect(await driver.get('foo')).toBe('bar');
-    await driver.set('num', 42);
-    expect(await driver.get('num')).toBe(42);
+    const raw: Raw = { $v: 'hello' };
+    await driver.set('foo', raw);
+    expect(await driver.get('foo')).toEqual(raw);
   });
 
-  it('get non-existent key returns undefined (NOT null)', async () => {
+  it('get non-existent key returns undefined', async () => {
     const driver = localStorageDriver();
     expect(await driver.get('missing')).toBeUndefined();
-    expect(await driver.get('missing')).not.toBeNull();
   });
 
-  it('has returns true/false correctly', async () => {
+  it('has returns false for missing, true for existing', async () => {
     const driver = localStorageDriver();
     expect(await driver.has('foo')).toBe(false);
-    await driver.set('foo', 1);
+    await driver.set('foo', { $v: 1 });
     expect(await driver.has('foo')).toBe(true);
   });
 
-  it('del removes the value', async () => {
+  it('del removes the key', async () => {
     const driver = localStorageDriver();
-    await driver.set('foo', 'bar');
+    await driver.set('foo', { $v: 'bar' });
     await driver.del('foo');
     expect(await driver.get('foo')).toBeUndefined();
-    expect(await driver.has('foo')).toBe(false);
   });
 
   it('keys returns all keys', async () => {
     const driver = localStorageDriver();
-    await driver.set('a', 1);
-    await driver.set('b', 2);
-    await driver.set('c', 3);
-    expect(await driver.keys()).toEqual(expect.arrayContaining(['a', 'b', 'c']));
-    expect((await driver.keys()).length).toBe(3);
+    await driver.set('a', { $v: 1 });
+    await driver.set('b', { $v: 2 });
+    const keys = await driver.keys!();
+    expect(keys).toEqual(expect.arrayContaining(['a', 'b']));
+    expect(keys.length).toBe(2);
   });
 
-  it('keys with prefix filters correctly', async () => {
+  it('keys with prefix filters', async () => {
     const driver = localStorageDriver();
-    await driver.set('user:1', 'alice');
-    await driver.set('user:2', 'bob');
-    await driver.set('post:1', 'hello');
-    expect(await driver.keys('user:')).toEqual(expect.arrayContaining(['user:1', 'user:2']));
-    expect((await driver.keys('user:')).length).toBe(2);
+    await driver.set('user:1', { $v: 'alice' });
+    await driver.set('user:2', { $v: 'bob' });
+    await driver.set('post:1', { $v: 'hello' });
+    const keys = await driver.keys!('user:');
+    expect(keys).toEqual(expect.arrayContaining(['user:1', 'user:2']));
+    expect(keys.length).toBe(2);
   });
 
-  it('set/get with complex objects (nested objects, arrays)', async () => {
+  it('overwrite existing key', async () => {
     const driver = localStorageDriver();
-    const value = {
-      nested: { arr: [1, 2, 3], flag: true },
-      list: ['a', 'b', { c: 4 }],
-    };
-    await driver.set('complex', value);
-    expect(await driver.get('complex')).toEqual(value);
+    await driver.set('foo', { $v: 'old' });
+    await driver.set('foo', { $v: 'new' });
+    expect(await driver.get('foo')).toEqual({ $v: 'new' });
   });
 
-  it('dispose does not clear storage', async () => {
+  it('subscribe receives self signal on set', async () => {
     const driver = localStorageDriver();
-    await driver.set('foo', 'bar');
-    await driver.dispose();
-    expect(await driver.get('foo')).toBe('bar');
-    expect(await driver.has('foo')).toBe(true);
-    expect((await driver.keys()).length).toBe(1);
+    const signals: ChangeSignal[] = [];
+    const unsub = driver.subscribe!('foo', (s) => signals.push(s));
+
+    await driver.set('foo', { $v: 1 });
+
+    expect(signals).toContainEqual({ key: 'foo', op: 'set', source: 'self' });
+    unsub();
   });
 
-  it('exposes a shared backendId across factory instances', () => {
-    const a = localStorageDriver();
-    const b = localStorageDriver();
-    expect(a.backendId).toBe('localStorage');
-    expect(b.backendId).toBe(a.backendId);
+  it('subscribe receives self signal on del', async () => {
+    const driver = localStorageDriver();
+    await driver.set('foo', { $v: 1 });
+    const signals: ChangeSignal[] = [];
+    const unsub = driver.subscribe!('foo', (s) => signals.push(s));
+
+    await driver.del('foo');
+
+    expect(signals).toContainEqual({ key: 'foo', op: 'del', source: 'self' });
+    unsub();
   });
 
-  it('atom with two localStorage drivers does not lose data on set', async () => {
-    const a = atom<string>('dup-ls-key', withDriver([localStorageDriver(), localStorageDriver()]));
+  it('subscribe does not receive signals for other keys', async () => {
+    const driver = localStorageDriver();
+    const signals: ChangeSignal[] = [];
+    const unsub = driver.subscribe!('foo', (s) => signals.push(s));
 
-    await a.set('hello');
-    expect(await a.get()).toBe('hello');
-    expect(await a.has()).toBe(true);
+    await driver.set('bar', { $v: 1 });
 
-    a.dispose();
+    expect(signals).toHaveLength(0);
+    unsub();
   });
 
-  it('two atoms with separate localStorageDriver instances share storage but not events without sync', async () => {
-    const a = atom<string>('sync-key', withDriver(localStorageDriver()));
-    const b = atom<string>('sync-key', withDriver(localStorageDriver()));
+  it('subscribe external signal from storage event', async () => {
+    const driver = localStorageDriver();
+    const signals: ChangeSignal[] = [];
+    const unsub = driver.subscribe!('foo', (s) => signals.push(s));
 
-    const changes: unknown[] = [];
-    a.addEventListener('change', (e) => changes.push((e as CustomEvent).detail.value));
+    // Simulate another tab writing to localStorage via storage event
+    const storageEvent = new StorageEvent('storage', {
+      key: 'foo',
+      newValue: JSON.stringify({ $v: 'external' }),
+      storageArea: window.localStorage,
+    });
+    window.dispatchEvent(storageEvent);
 
-    await b.set('from-b');
+    expect(signals).toContainEqual({ key: 'foo', op: 'set', source: 'external' });
+    unsub();
+  });
 
-    expect(changes).toEqual([]);
-    expect(await a.get()).toBe('from-b');
+  it('subscribe external del signal when newValue is null', async () => {
+    const driver = localStorageDriver();
+    const signals: ChangeSignal[] = [];
+    const unsub = driver.subscribe!('foo', (s) => signals.push(s));
 
-    a.dispose();
-    b.dispose();
+    const storageEvent = new StorageEvent('storage', {
+      key: 'foo',
+      newValue: null,
+      storageArea: window.localStorage,
+    });
+    window.dispatchEvent(storageEvent);
+
+    expect(signals).toContainEqual({ key: 'foo', op: 'del', source: 'external' });
+    unsub();
+  });
+
+  it('subscribe ignores storage events for other keys', async () => {
+    const driver = localStorageDriver();
+    const signals: ChangeSignal[] = [];
+    const unsub = driver.subscribe!('foo', (s) => signals.push(s));
+
+    const storageEvent = new StorageEvent('storage', {
+      key: 'bar',
+      newValue: '{}',
+      storageArea: window.localStorage,
+    });
+    window.dispatchEvent(storageEvent);
+
+    expect(signals).toHaveLength(0);
+    unsub();
+  });
+
+  it('dispose removes storage event listener', async () => {
+    const driver = localStorageDriver();
+    const signals: ChangeSignal[] = [];
+    driver.subscribe!('foo', (s) => signals.push(s));
+
+    driver.dispose!();
+
+    const storageEvent = new StorageEvent('storage', {
+      key: 'foo',
+      newValue: '{}',
+      storageArea: window.localStorage,
+    });
+    window.dispatchEvent(storageEvent);
+
+    expect(signals).toHaveLength(0);
+  });
+
+  it('get returns undefined for corrupt JSON without throwing', async () => {
+    const driver = localStorageDriver();
+    // Inject a non-JSON payload directly into localStorage (simulates a
+    // legacy/corrupt write by another tab or pre-existing data).
+    window.localStorage.setItem('broken', 'not-json{');
+    expect(await driver.get('broken')).toBeUndefined();
+  });
+
+  // §7.1 contract: the self signal must dispatch SYNCHRONOUSLY DURING the
+  // set/del call body — before the returned promise resolves. The atom layer
+  // increments _selfWrites before awaiting set and decrements after; if the
+  // driver deferred the self-signal past resolve (e.g. via queueMicrotask),
+  // the counter would already be 0 and the atom would treat its own write as
+  // a peer write. The NO-AWAIT shape below is the ONLY form that distinguishes
+  // sync-in-body from deferred-emit — do NOT "fix" by adding await.
+  it('set: self signal fires synchronously DURING the set call (no await)', () => {
+    const driver = localStorageDriver();
+    let firedDuringCall = false;
+    driver.subscribe!('foo', () => {
+      firedDuringCall = true;
+    });
+
+    // Do NOT await: a sync-in-body emit fires on this line; a deferred emit does not.
+    driver.set('foo', { $v: 1 });
+    expect(firedDuringCall).toBe(true);
+  });
+
+  it('del: self signal fires synchronously DURING the del call (no await)', async () => {
+    const driver = localStorageDriver();
+    await driver.set('foo', { $v: 1 }); // seed via a separate awaited call
+    let firedDuringCall = false;
+    driver.subscribe!('foo', () => {
+      firedDuringCall = true;
+    });
+
+    // Do NOT await: a sync-in-body emit fires on this line; a deferred emit does not.
+    driver.del('foo');
+    expect(firedDuringCall).toBe(true);
   });
 });

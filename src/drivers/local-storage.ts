@@ -1,11 +1,33 @@
-import type { Driver } from '../types';
+import type { ChangeSignal, Driver, Raw } from '../types';
+
+interface Subscriber {
+  key: string;
+  fn: (signal: ChangeSignal) => void;
+}
 
 export function localStorageDriver(): Driver {
+  const subscribers = new Set<Subscriber>();
+
+  function emit(signal: ChangeSignal): void {
+    for (const sub of subscribers) {
+      if (sub.key === signal.key) {
+        sub.fn(signal);
+      }
+    }
+  }
+
+  function onStorageEvent(event: StorageEvent): void {
+    if (event.storageArea !== window.localStorage) return;
+    if (event.key === null) return;
+
+    const op = event.newValue === null ? 'del' : 'set';
+    emit({ key: event.key, op, source: 'external' });
+  }
+
   return {
     name: 'localStorage',
-    backendId: 'localStorage',
 
-    available() {
+    available(): boolean {
       try {
         const key = '__atorage_test__';
         window.localStorage.setItem(key, '1');
@@ -16,29 +38,34 @@ export function localStorageDriver(): Driver {
       }
     },
 
-    async get(key) {
+    async get(key: string): Promise<Raw | undefined> {
       const raw = window.localStorage.getItem(key);
       if (raw === null) return undefined;
       try {
-        return JSON.parse(raw);
+        return JSON.parse(raw) as Raw;
       } catch {
-        return raw;
+        // corrupt / non-JSON payload — treat as missing rather than throwing.
+        return undefined;
       }
     },
 
-    async set(key, value) {
-      window.localStorage.setItem(key, JSON.stringify(value));
+    async set(key: string, raw: Raw): Promise<void> {
+      window.localStorage.setItem(key, JSON.stringify(raw));
+      // §7.1: self signal dispatched SYNCHRONOUSLY within the async body,
+      // before the returned promise resolves (memory.ts pattern).
+      emit({ key, op: 'set', source: 'self' });
     },
 
-    async del(key) {
+    async del(key: string): Promise<void> {
       window.localStorage.removeItem(key);
+      emit({ key, op: 'del', source: 'self' });
     },
 
-    async has(key) {
+    async has(key: string): Promise<boolean> {
       return window.localStorage.getItem(key) !== null;
     },
 
-    async keys(prefix?) {
+    async keys(prefix?: string): Promise<string[]> {
       const result: string[] = [];
       for (let i = 0; i < window.localStorage.length; i++) {
         const key = window.localStorage.key(i);
@@ -51,6 +78,19 @@ export function localStorageDriver(): Driver {
       return result;
     },
 
-    async dispose() {},
+    dispose(): void {
+      window.removeEventListener('storage', onStorageEvent);
+      subscribers.clear();
+    },
+
+    subscribe(key: string, fn: (signal: ChangeSignal) => void): () => void {
+      const sub: Subscriber = { key, fn };
+      subscribers.add(sub);
+      // ensure storage listener is attached (idempotent — addEventListener dedupes identical refs)
+      window.addEventListener('storage', onStorageEvent);
+      return () => {
+        subscribers.delete(sub);
+      };
+    },
   };
 }
