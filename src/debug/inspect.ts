@@ -5,7 +5,7 @@ export interface InspectResult {
   exists: boolean;
   raw: unknown;
   value: unknown;
-  meta: Record<string, unknown>;
+  meta: Record<string, Record<string, unknown>>;
 }
 
 export async function inspect(driver: Driver, key: string): Promise<InspectResult> {
