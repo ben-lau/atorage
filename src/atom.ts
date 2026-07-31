@@ -10,7 +10,7 @@ import type {
   Scope,
   WriteCtx,
 } from './types';
-import { AtomDisposedError, StorageError } from './errors';
+import { AtomDisposedError, StorageError, ValidationError } from './errors';
 import { createNamespacedMeta, unwrap, wrap } from './core/wrap';
 import { EventDispatcher } from './core/dispatch';
 
@@ -156,9 +156,15 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
 
   async set(value: T): Promise<void> {
     this._ensureAlive();
-    // set(undefined) is a programmer error — use del() to remove (spec §9.2).
+    // set(undefined) is an invalid-value error — use del() to remove (spec §9.2).
+    // ValidationError (Task 2) carries key + value; the brief's StorageError was
+    // a brief-authoring slip (spec §9.2 only says "set(undefined) 抛错").
     if (value === undefined) {
-      throw new StorageError(`Cannot set undefined — use del() to remove "${this.key}"`);
+      throw new ValidationError(
+        `Cannot set undefined — use del() to remove "${this.key}"`,
+        this.key,
+        undefined,
+      );
     }
 
     const errors: Error[] = [];
@@ -168,7 +174,7 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     let currentValue = value;
     for (const plugin of this._plugins) {
       if (!plugin.beforeWrite) continue;
-      const ctx = this._writeCtx(plugin.name, metaStore, errors);
+      const ctx = this._writeCtx(plugin.name, metaStore, errors, currentValue);
       const result = await plugin.beforeWrite(currentValue, ctx);
       if (result !== undefined) {
         currentValue = result as T;
@@ -189,7 +195,7 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     // block), so it propagates and the change event below is skipped.
     for (const plugin of this._plugins) {
       if (!plugin.afterWrite) continue;
-      const ctx = this._writeCtx(plugin.name, metaStore, errors);
+      const ctx = this._writeCtx(plugin.name, metaStore, errors, currentValue);
       await plugin.afterWrite(currentValue, ctx);
     }
 
@@ -283,13 +289,25 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     pluginName: string,
     store: Record<string, Record<string, unknown>>,
     errors: Error[],
-  ): ReadCtx {
+  ): ReadCtx<T> {
     return {
       key: this.key,
       atomId: this._atomId,
       meta: createNamespacedMeta(pluginName, store),
       reportError: (err: Error) => {
         errors.push(err);
+      },
+      // fire-and-forget — must not be awaited by plugins (spec §9.4).
+      deleteSelf: () => {
+        setTimeout(() => {
+          void this.del();
+        }, 0);
+      },
+      // fire-and-forget — must not be awaited by plugins (spec §9.4).
+      writeSelf: (v: T) => {
+        setTimeout(() => {
+          void this.set(v);
+        }, 0);
       },
     };
   }
@@ -298,13 +316,33 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     pluginName: string,
     store: Record<string, Record<string, unknown>>,
     errors: Error[],
-  ): WriteCtx {
+    value: T,
+  ): WriteCtx<T> {
     return {
       key: this.key,
       atomId: this._atomId,
       meta: createNamespacedMeta(pluginName, store),
       reportError: (err: Error) => {
         errors.push(err);
+      },
+      // fire-and-forget — must not be awaited by plugins (spec §9.4).
+      deleteSelf: () => {
+        setTimeout(() => {
+          void this.del();
+        }, 0);
+      },
+      // fire-and-forget — must not be awaited by plugins (spec §9.4).
+      writeSelf: (v: T) => {
+        setTimeout(() => {
+          void this.set(v);
+        }, 0);
+      },
+      // fire-and-forget — must not be awaited by plugins (spec §9.4). Captures the
+      // value of the in-flight set; debounce uses this to coalesce delayed writes.
+      deferWrite: (ms: number) => {
+        setTimeout(() => {
+          void this.set(value);
+        }, ms);
       },
     };
   }
@@ -315,6 +353,12 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
       atomId: this._atomId,
       reportError: (err: Error) => {
         errors.push(err);
+      },
+      // fire-and-forget — must not be awaited by plugins (spec §9.4).
+      deleteSelf: () => {
+        setTimeout(() => {
+          void this.del();
+        }, 0);
       },
     };
   }

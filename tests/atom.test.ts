@@ -49,10 +49,16 @@ describe('atom core CRUD', () => {
     a.dispose();
   });
 
-  it('set(undefined) throws StorageError (use del to remove)', async () => {
+  it('set(undefined) throws ValidationError (use del to remove)', async () => {
     const a = atom<string | undefined>('k', withDriver(memoryDriver()));
-    await expect(a.set(undefined)).rejects.toThrow(StorageError);
-    a.dispose();
+    try {
+      const thrown = await a.set(undefined).catch((e: unknown) => e);
+      expect(thrown).toBeInstanceOf(ValidationError);
+      expect((thrown as ValidationError).key).toBe('k');
+      expect((thrown as ValidationError).value).toBeUndefined();
+    } finally {
+      a.dispose();
+    }
   });
 
   it('no driver throws on get', async () => {
@@ -568,6 +574,140 @@ describe('atom plugin guards', () => {
     expect(() => atom<string>('k', withDriver(memoryDriver()), withPlugins(p1, p2))).toThrow(
       StorageError,
     );
+  });
+});
+
+// ── ctx side-effect methods (spec §9.4) ───────────
+describe('atom ctx side-effects (deleteSelf/writeSelf/deferWrite)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('deleteSelf (from afterRead) schedules a del after the get pipeline', async () => {
+    // ttl-style: afterRead calls ctx.deleteSelf(). get returns; then a del fires
+    // + delete event. Awaiting would re-enter del = undefined behavior (spec §9.4).
+    const ttl: AtomPlugin<string> = {
+      name: 'ttl',
+      afterRead(_raw, ctx) {
+        ctx.deleteSelf();
+        return undefined;
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(ttl));
+    const deleteListener = vi.fn();
+    a.addEventListener('delete', deleteListener);
+    await a.set('x');
+
+    // get triggers afterRead → deleteSelf (scheduled, not yet fired).
+    await a.get();
+    expect(deleteListener).not.toHaveBeenCalled();
+
+    // Flush the macrotask: the scheduled del runs AFTER the get pipeline returned.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deleteListener).toHaveBeenCalledOnce();
+    expect(await a.has()).toBe(false);
+    a.dispose();
+  });
+
+  it('writeSelf (from afterRead) schedules a set after the get pipeline', async () => {
+    // versioned-style: afterRead migrates and calls ctx.writeSelf(migrated).
+    // get returns the migrated value; then a set fires + change event.
+    const versioned: AtomPlugin<string> = {
+      name: 'versioned',
+      afterRead(raw, ctx) {
+        if (raw === 'v1') {
+          ctx.writeSelf('v2');
+        }
+        return raw;
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(versioned));
+    await a.set('v1');
+    // Attach the listener AFTER the initial set so only the deferred set counts.
+    const changeListener = vi.fn();
+    a.addEventListener('change', changeListener);
+
+    // get triggers afterRead → writeSelf('v2') (scheduled, not yet fired).
+    expect(await a.get()).toBe('v1');
+    expect(changeListener).not.toHaveBeenCalled();
+
+    // Flush: scheduled set runs after the get pipeline returned.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(changeListener).toHaveBeenCalledOnce();
+    const event = changeListener.mock.calls[0]![0] as CustomEvent;
+    expect(event.detail).toEqual({ value: 'v2', source: 'self' });
+    expect(await a.get()).toBe('v2');
+    a.dispose();
+  });
+
+  it('deferWrite(ms) (from beforeWrite) schedules a delayed set', async () => {
+    // debounce-style: beforeWrite calls ctx.deferWrite(ms). The current set's
+    // value is captured; ms later a set fires + change event.
+    const calls: string[] = [];
+    const debounce: AtomPlugin<string> = {
+      name: 'debounce',
+      beforeWrite(value, ctx) {
+        calls.push(`beforeWrite:${value}`);
+        ctx.deferWrite(50);
+        return value;
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(debounce));
+    const changeListener = vi.fn();
+    a.addEventListener('change', changeListener);
+
+    // The immediate set writes the driver and fires change (deferWrite only
+    // schedules an additional delayed write; short-circuiting the immediate
+    // write is the debounce plugin's job, not atom.ts's — spec §9.4).
+    await a.set('first');
+    expect(calls).toEqual(['beforeWrite:first']);
+    expect(changeListener).toHaveBeenCalledOnce();
+
+    // Before ms elapses: no second write.
+    await vi.advanceTimersByTimeAsync(49);
+    expect(changeListener).toHaveBeenCalledOnce();
+
+    // At ms: the deferred set fires.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(changeListener).toHaveBeenCalledTimes(2);
+    const event = changeListener.mock.calls[1]![0] as CustomEvent;
+    expect(event.detail).toEqual({ value: 'first', source: 'self' });
+    a.dispose();
+  });
+
+  it('side-effect methods return void (fire-and-forget, not awaitable)', async () => {
+    const seen: unknown[] = [];
+    let wrote = false;
+    let read = false;
+    const probe: AtomPlugin<string> = {
+      name: 'probe',
+      beforeWrite(value, ctx) {
+        if (!wrote) {
+          wrote = true;
+          seen.push(ctx.deferWrite(0));
+        }
+        return value;
+      },
+      afterRead(_raw, ctx) {
+        if (!read) {
+          read = true;
+          seen.push(ctx.deleteSelf());
+          seen.push(ctx.writeSelf('x'));
+        }
+        return undefined;
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(probe));
+    await a.set('v');
+    await a.get();
+    // Every side-effect method returns undefined — plugins cannot await them.
+    expect(seen.every((r) => r === undefined)).toBe(true);
+    // Drain scheduled timers (gated, so no recursion) before dispose.
+    await vi.runAllTimersAsync();
+    a.dispose();
   });
 });
 

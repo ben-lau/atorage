@@ -32,34 +32,56 @@ export interface NamespacedMeta {
 }
 
 // ── ctx ───────────────────────────────────────────
-export interface WriteCtx {
+//
+// Side-effect methods (spec §9.4): deleteSelf / writeSelf / deferWrite are
+// FIRE-AND-FORGET — plugins MUST NOT await them (awaiting re-enters the
+// del/set pipeline = undefined behavior). The atom schedules each to run
+// AFTER the current get/set/del pipeline returns (not immediately, not
+// re-entrantly). Used by ttl (afterRead→deleteSelf), versioned
+// (afterRead→writeSelf) and debounce (beforeWrite→deferWrite).
+export interface WriteCtx<T = unknown> {
   key: string;
   atomId: string;
   meta: NamespacedMeta;
   reportError(error: Error): void;
+  /** Schedule a del after the current pipeline. Fire-and-forget (spec §9.4). */
+  deleteSelf(): void;
+  /** Schedule a set of `value` after the current pipeline. Fire-and-forget (spec §9.4). */
+  writeSelf(value: T): void;
+  /**
+   * Schedule a delayed set of the value currently being written, `ms` later.
+   * Fire-and-forget (spec §9.4). Used by debounce to coalesce writes.
+   */
+  deferWrite(ms: number): void;
 }
 
-export interface ReadCtx {
+export interface ReadCtx<T = unknown> {
   key: string;
   atomId: string;
   meta: NamespacedMeta;
   reportError(error: Error): void;
+  /** Schedule a del after the current pipeline. Fire-and-forget (spec §9.4). */
+  deleteSelf(): void;
+  /** Schedule a set of `value` after the current pipeline. Fire-and-forget (spec §9.4). */
+  writeSelf(value: T): void;
 }
 
 export interface DelCtx {
   key: string;
   atomId: string;
   reportError(error: Error): void;
+  /** Schedule a del after the current pipeline. Fire-and-forget (spec §9.4). */
+  deleteSelf(): void;
 }
 
 // ── 插件 ──────────────────────────────────────────
 export interface AtomPlugin<T = any> {
   name: string;
   priority?: number;
-  beforeWrite?(value: T, ctx: WriteCtx): T | void | Promise<T | void>;
-  afterWrite?(value: T, ctx: WriteCtx): void | Promise<void>;
-  beforeRead?(ctx: ReadCtx): T | undefined | void | Promise<T | undefined | void>;
-  afterRead?(raw: T | undefined, ctx: ReadCtx): T | undefined | Promise<T | undefined>;
+  beforeWrite?(value: T, ctx: WriteCtx<T>): T | void | Promise<T | void>;
+  afterWrite?(value: T, ctx: WriteCtx<T>): void | Promise<void>;
+  beforeRead?(ctx: ReadCtx<T>): T | undefined | void | Promise<T | undefined | void>;
+  afterRead?(raw: T | undefined, ctx: ReadCtx<T>): T | undefined | Promise<T | undefined>;
   beforeDelete?(ctx: DelCtx): void | Promise<void>;
   afterDelete?(ctx: DelCtx): void | Promise<void>;
   onError?(error: Error, ctx: { key: string; atomId: string }): void;
