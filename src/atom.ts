@@ -1,339 +1,258 @@
 import type {
   Atom,
-  AtomChangeEventDetail,
   AtomConfig,
-  AtomErrorEventDetail,
   AtomModifier,
+  AtomPlugin,
+  ChangeSignal,
+  DelCtx,
   Driver,
-  Middleware,
-  MiddlewareContext,
-  MiddlewareWithHooks,
+  ReadCtx,
+  Scope,
+  WriteCtx,
 } from './types';
 import { AtomDisposedError, StorageError } from './errors';
-import { wrap, unwrap } from './core/wrap';
-import { AsyncMutex } from './core/mutex';
-import { executePipeline } from './core/pipeline';
-import { degradedGet, degradedSet, degradedDel } from './core/degradation';
-import { isBatching, deferEvent } from './batch';
+import { createNamespacedMeta, unwrap, wrap } from './core/wrap';
+import { EventDispatcher } from './core/dispatch';
 
 let atomIdCounter = 0;
 
-function isMiddlewareWithHooks(mw: Middleware): mw is MiddlewareWithHooks {
-  return typeof mw !== 'function' && 'handle' in mw;
-}
-
 function createEmptyConfig<T>(): AtomConfig<T> {
-  return {
-    drivers: [],
-    scopes: [],
-    middleware: [],
-    preMiddleware: [],
-  };
+  return { driver: null, scope: null, plugins: [] };
 }
 
+/**
+ * Sort plugins by priority ascending (lower priority number runs first).
+ * Stable for equal priority (preserves declaration order) because
+ * Array.prototype.sort is stable in modern engines and we copy first.
+ * (spec §6.1 / §10.2: same hook ordered by priority, default 0.)
+ */
+function sortPlugins<T>(plugins: AtomPlugin<T>[]): AtomPlugin<T>[] {
+  return [...plugins].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+}
+
+/**
+ * AtomImpl — the heart of atorage.
+ *
+ * Layering (spec §5):
+ *   get:  beforeRead (may short-circuit) → driver.get → afterRead (may transform)
+ *   set:  beforeWrite (may transform) → driver.set → afterWrite (observe) → change
+ *   del:  beforeDelete → driver.del → afterDelete (observe) → delete
+ *
+ * Concurrency / self-echo (spec §7.1, §9.3):
+ *   The atom subscribes to its driver's signals. When the atom itself calls
+ *   set()/del(), the driver emits a source:'self' signal SYNCHRONOUSLY inside
+ *   the async body, before set/del resolve (Task 5 locked this). The atom must
+ *   ignore its OWN self-signals — it already fires change/delete inside the
+ *   set/del path, so honouring the echo would double-fire. We use a COUNTER
+ *   `_selfWrites` (not a boolean flag): increment before awaiting driver.set/del,
+ *   decrement in finally. A boolean is unsafe under interleaved concurrent set
+ *   calls — one finally would clear another in-flight set's flag and let its
+ *   echo through (review round 3). JS is single-threaded so ++/-- are atomic.
+ *   In _onSignal: `source === 'self' && _selfWrites > 0` → ignore.
+ *
+ * Errors (spec §9.2):
+ *   throw = fatal (caller handles, NO error event): validate throws, driver
+ *   all-fail, set(undefined), using a disposed atom.
+ *   error event = non-fatal (observer): ctx.reportError collects errors; the
+ *   operation continues, then onError hooks fire (priority order) and the
+ *   'error' event dispatches. Hook throws are fatal (propagate to caller).
+ *
+ * Events (spec §9.3, Task 4):
+ *   EventDispatcher is a PURE FORWARDER — no content dedupe (two same-value
+ *   writes both fire), no flush. Self-echo protection lives HERE via the
+ *   _selfWrites counter, not in the dispatcher. The atom extends EventTarget;
+ *   the dispatcher forwards change/delete/error to it.
+ */
 class AtomImpl<T> extends EventTarget implements Atom<T> {
   readonly key: string;
-
-  private _atomId: string;
-  private _drivers: Driver[];
-  private _middleware: Middleware[];
+  private readonly _atomId: string;
+  private readonly _driver: Driver | null;
+  private readonly _plugins: AtomPlugin<T>[];
   private _disposed = false;
-  private _mutex = new AsyncMutex();
-  private _scopeCleanups: Array<() => void> = [];
-  private _driversReady: Promise<void>;
-  private _refreshing = false;
-  private _lastKnown: T | undefined = undefined;
+  private readonly _dispatcher: EventDispatcher;
+  private _scopeCleanup: (() => void) | null = null;
+  private _driverUnsub: (() => void) | null = null;
+  // self-echo protection counter (spec §7.1) — see class doc.
+  private _selfWrites = 0;
 
-  constructor(key: string, config: AtomConfig<T>) {
+  constructor(key: string, ...modifiers: AtomModifier<T>[]) {
     super();
     this._atomId = `atom_${++atomIdCounter}`;
 
-    const scopes = [...new Set(config.scopes)];
-    const prefix = scopes.map((s) => s.name).join(':');
-    this.key = prefix ? `${prefix}:${key}` : key;
+    let config = createEmptyConfig<T>();
+    for (const mod of modifiers) {
+      config = mod(config);
+    }
 
-    this._drivers = [...new Set(config.drivers)];
-    this._middleware = [...config.preMiddleware, ...config.middleware];
+    this._driver = config.driver;
+    this._plugins = sortPlugins(config.plugins);
 
-    this._registerScopes(scopes);
-    this._initMiddleware();
-    this._driversReady = this._filterDrivers();
+    // spec §8.4: two same-name plugins would collide on the meta namespace.
+    this._assertUniquePluginNames();
+
+    // scope: derive prefixed key and register a cleaner (the atom's del) so
+    // scope.clear / scope.dispose({destroyAtoms:true}) can remove this atom's
+    // data without the scope reaching into the driver layer (spec §9.1).
+    let finalKey = key;
+    if (config.scope) {
+      const scope: Scope = config.scope;
+      finalKey = scope.prefix ? `${scope.prefix}:${key}` : key;
+      this._scopeCleanup = scope._register(() => {
+        if (this._disposed) return Promise.resolve();
+        // The cleaner is the atom's own del — fire-and-forget from the scope's
+        // perspective on the dispose path; awaited on the clear path.
+        return this.del();
+      });
+    }
+    this.key = finalKey;
+
+    this._dispatcher = new EventDispatcher(this, this.key);
+
+    // Subscribe to driver signals so peer atoms (and external writes routed
+    // through the driver) propagate as change/delete events here.
+    if (this._driver?.subscribe) {
+      this._driverUnsub = this._driver.subscribe(this.key, (signal) => this._onSignal(signal));
+    }
   }
 
   // ── Public API ──────────────────────────────────
 
   async get(): Promise<T | undefined> {
     this._ensureAlive();
-    return this._run(() => this._doGet());
-  }
+    const errors: Error[] = [];
+    const metaStore: Record<string, Record<string, unknown>> = {};
 
-  peek(): T | undefined {
-    this._ensureAlive();
-    return this._lastKnown;
+    // beforeRead — may short-circuit (escape hatch, spec §6.2). A plugin
+    // returning a non-undefined value skips the driver and afterRead.
+    for (const plugin of this._plugins) {
+      if (!plugin.beforeRead) continue;
+      const ctx = this._readCtx(plugin.name, {}, errors);
+      const result = await plugin.beforeRead(ctx);
+      if (result !== undefined) {
+        this._emitCollected(errors);
+        return result as T | undefined;
+      }
+    }
+
+    // driver is truth — always I/O, no memory cache (spec §1, peek deleted).
+    const raw = await this._requireDriver().get(this.key);
+    const { value, meta } = unwrap(raw);
+    Object.assign(metaStore, meta);
+
+    // afterRead — observers/transformers, may rewrite the value.
+    let currentValue = value as T | undefined;
+    for (const plugin of this._plugins) {
+      if (!plugin.afterRead) continue;
+      const ctx = this._readCtx(plugin.name, metaStore, errors);
+      const transformed = await plugin.afterRead(currentValue, ctx);
+      if (transformed !== undefined) {
+        currentValue = transformed as T | undefined;
+      }
+    }
+
+    this._emitCollected(errors);
+    return currentValue;
   }
 
   async set(value: T): Promise<void> {
     this._ensureAlive();
-    return this._run(() => this._doSet(value));
+    // set(undefined) is a programmer error — use del() to remove (spec §9.2).
+    if (value === undefined) {
+      throw new StorageError(`Cannot set undefined — use del() to remove "${this.key}"`);
+    }
+
+    const errors: Error[] = [];
+    const metaStore: Record<string, Record<string, unknown>> = {};
+
+    // beforeWrite — may transform the value (chain through plugins).
+    let currentValue = value;
+    for (const plugin of this._plugins) {
+      if (!plugin.beforeWrite) continue;
+      const ctx = this._writeCtx(plugin.name, metaStore, errors);
+      const result = await plugin.beforeWrite(currentValue, ctx);
+      if (result !== undefined) {
+        currentValue = result as T;
+      }
+    }
+
+    // Write to the driver. The counter guards the synchronous self-signal the
+    // driver emits inside its async body (spec §7.1, Task 5 contract).
+    const raw = wrap(currentValue, metaStore);
+    this._selfWrites++;
+    try {
+      await this._requireDriver().set(this.key, raw);
+    } finally {
+      this._selfWrites--;
+    }
+
+    // afterWrite — observers. A throw here is fatal (spec §9.2: hook throws
+    // block), so it propagates and the change event below is skipped.
+    for (const plugin of this._plugins) {
+      if (!plugin.afterWrite) continue;
+      const ctx = this._writeCtx(plugin.name, metaStore, errors);
+      await plugin.afterWrite(currentValue, ctx);
+    }
+
+    // Dispatch change (self) — no content dedupe (spec §9.3).
+    this._dispatcher.dispatchChange(currentValue, 'self');
+    this._emitCollected(errors);
   }
 
   async del(): Promise<void> {
     this._ensureAlive();
-    return this._run(async () => {
-      const { ctx, errors } = this._createContext('del');
 
-      await executePipeline(this._middleware, ctx, async () => {
-        await this._ensureDrivers();
-        await degradedDel(this._drivers, this.key);
-        this._dispatchDelete();
-      });
+    const errors: Error[] = [];
 
-      this._lastKnown = undefined;
-      this._flushErrors(errors);
-    });
+    // beforeDelete — may block the delete by throwing (fatal).
+    for (const plugin of this._plugins) {
+      if (!plugin.beforeDelete) continue;
+      const ctx = this._delCtx(errors);
+      await plugin.beforeDelete(ctx);
+    }
+
+    // Driver delete — counter guards the synchronous self-del signal.
+    this._selfWrites++;
+    try {
+      await this._requireDriver().del(this.key);
+    } finally {
+      this._selfWrites--;
+    }
+
+    // afterDelete — observers. Throws are fatal (propagate).
+    for (const plugin of this._plugins) {
+      if (!plugin.afterDelete) continue;
+      const ctx = this._delCtx(errors);
+      await plugin.afterDelete(ctx);
+    }
+
+    this._dispatcher.dispatchDelete('self');
+    this._emitCollected(errors);
   }
 
   async has(): Promise<boolean> {
     this._ensureAlive();
-    return this._run(async () => {
-      await this._ensureDrivers();
-      const stored = await degradedGet(this._drivers, this.key, (err) => this._dispatchError(err));
-      const { value, meta } = unwrap(stored);
-
-      const { ctx, flags, errors } = this._createContext('has', value, meta);
-
-      await executePipeline(this._middleware, ctx, async () => {});
-
-      await this._applyReadFlags(ctx, flags);
-
-      this._flushErrors(errors);
-      return ctx.value !== undefined;
-    });
-  }
-
-  async update(updater: (prev: T | undefined) => T | Promise<T>): Promise<T> {
-    this._ensureAlive();
-    return this._mutex.run(() =>
-      this._run(async () => {
-        this._ensureAlive();
-        const prev = (await this._doGet()) as T | undefined;
-        const next = await updater(prev);
-        await this._doSet(next);
-        return next;
-      }),
-    );
-  }
-
-  async getMeta(): Promise<Record<string, unknown> | undefined> {
-    this._ensureAlive();
-    return this._run(async () => {
-      await this._ensureDrivers();
-      const stored = await degradedGet(this._drivers, this.key, (err) => this._dispatchError(err));
-      if (stored === undefined) return undefined;
-      const { meta } = unwrap(stored);
-      return Object.keys(meta).length > 0 ? meta : undefined;
-    });
+    return this._requireDriver().has(this.key);
   }
 
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
-    this._lastKnown = undefined;
 
-    for (const cleanup of this._scopeCleanups) {
-      cleanup();
+    // Stop receiving driver signals — a disposed atom must not wake on peer
+    // writes (and must not double-del via a late signal).
+    if (this._driverUnsub) {
+      this._driverUnsub();
+      this._driverUnsub = null;
     }
-    this._scopeCleanups = [];
-
-    for (const mw of this._middleware) {
-      if (isMiddlewareWithHooks(mw) && mw.onDispose) {
-        mw.onDispose({ key: this.key, atomId: this._atomId });
-      }
+    // Unregister the scope cleaner so a later scope.clear does not invoke
+    // del() on a disposed atom (which would throw AtomDisposedError).
+    if (this._scopeCleanup) {
+      this._scopeCleanup();
+      this._scopeCleanup = null;
     }
   }
 
   // ── Internal ────────────────────────────────────
-
-  private async _ensureDrivers(): Promise<void> {
-    await this._driversReady;
-    if (this._drivers.length === 0) {
-      throw new StorageError(
-        `Atom "${this.key}" has no available drivers. Did you forget withDriver()?`,
-      );
-    }
-  }
-
-  private _createContext(
-    operation: MiddlewareContext['operation'],
-    value?: unknown,
-    meta?: Record<string, unknown>,
-  ): { ctx: MiddlewareContext; flags: { writeback: boolean; delete: boolean }; errors: Error[] } {
-    const errors: Error[] = [];
-    const flags = { writeback: false, delete: false };
-    return {
-      ctx: {
-        key: this.key,
-        atomId: this._atomId,
-        operation,
-        value,
-        meta: meta ? { ...meta } : {},
-        requestWriteback: () => {
-          flags.writeback = true;
-        },
-        requestDelete: () => {
-          flags.delete = true;
-        },
-        reportError: (err) => {
-          errors.push(err);
-        },
-        refresh: () => this._refresh(),
-      },
-      flags,
-      errors,
-    };
-  }
-
-  private _flushErrors(errors: Error[]): void {
-    for (const err of errors) this._dispatchError(err);
-  }
-
-  private async _run<R>(fn: () => Promise<R>): Promise<R> {
-    try {
-      return await fn();
-    } catch (err) {
-      this._dispatchError(err instanceof Error ? err : new Error(String(err)));
-      throw err;
-    }
-  }
-
-  private async _refresh(): Promise<void> {
-    this._ensureAlive();
-    if (this._refreshing) return;
-    this._refreshing = true;
-    try {
-      await this._run(async () => {
-        const { ctx, flags, errors } = this._createContext('refresh');
-
-        await executePipeline(this._middleware, ctx, async () => {
-          await this._ensureDrivers();
-          const stored = await degradedGet(this._drivers, this.key, ctx.reportError);
-          const { value, meta } = unwrap(stored);
-          ctx.value = value;
-          Object.assign(ctx.meta, meta);
-        });
-
-        await this._applyReadFlags(ctx, flags);
-
-        this._lastKnown = ctx.value as T | undefined;
-
-        if (ctx.value === undefined) {
-          this._dispatchDelete();
-        } else {
-          this._dispatchChange(ctx.value as T);
-        }
-
-        this._flushErrors(errors);
-      });
-    } finally {
-      this._refreshing = false;
-    }
-  }
-
-  private async _doGet(): Promise<T | undefined> {
-    const { ctx, flags, errors } = this._createContext('get');
-
-    await executePipeline(this._middleware, ctx, async () => {
-      await this._ensureDrivers();
-      const stored = await degradedGet(this._drivers, this.key, ctx.reportError);
-      const { value, meta } = unwrap(stored);
-      ctx.value = value;
-      Object.assign(ctx.meta, meta);
-    });
-
-    await this._applyReadFlags(ctx, flags);
-
-    this._lastKnown = ctx.value as T | undefined;
-    this._flushErrors(errors);
-
-    return ctx.value as T | undefined;
-  }
-
-  /** Honor middleware requestWriteback / requestDelete after a read-side pipeline. */
-  private async _applyReadFlags(
-    ctx: MiddlewareContext,
-    flags: { writeback: boolean; delete: boolean },
-  ): Promise<void> {
-    if (flags.writeback && ctx.value !== undefined) {
-      await this._doSet(ctx.value as T, { meta: ctx.meta, isWriteback: true });
-    }
-    if (flags.delete && ctx.value === undefined) {
-      await degradedDel(this._drivers, this.key);
-    }
-  }
-
-  private async _doSet(
-    value: T,
-    options?: { meta?: Record<string, unknown>; isWriteback?: boolean },
-  ): Promise<void> {
-    const { ctx, errors } = this._createContext('set', value, options?.meta);
-    if (options?.isWriteback) {
-      ctx.isWriteback = true;
-    }
-
-    await executePipeline(this._middleware, ctx, async () => {
-      await this._ensureDrivers();
-      const wrapped = wrap(ctx.value, ctx.meta);
-      await degradedSet(this._drivers, this.key, wrapped, ctx.reportError);
-      if (!options?.isWriteback) {
-        this._dispatchChange(ctx.value as T | undefined);
-      }
-    });
-
-    this._lastKnown = value;
-    this._flushErrors(errors);
-  }
-
-  private _initMiddleware(): void {
-    for (const mw of this._middleware) {
-      if (isMiddlewareWithHooks(mw) && mw.onInit) {
-        mw.onInit({
-          key: this.key,
-          atomId: this._atomId,
-          refresh: () => this._refresh(),
-        });
-      }
-    }
-  }
-
-  private _registerScopes(scopes: AtomConfig<T>['scopes']): void {
-    for (const scope of scopes) {
-      const cleanup = scope._register(async () => {
-        if (!this._disposed) {
-          await this.del();
-        }
-      });
-      this._scopeCleanups.push(cleanup);
-    }
-  }
-
-  private async _filterDrivers(): Promise<void> {
-    const filtered: Driver[] = [];
-    for (const driver of this._drivers) {
-      if (driver.available) {
-        try {
-          const result = await driver.available();
-          if (result) {
-            filtered.push(driver);
-          }
-        } catch {
-          // available() threw or rejected → treat as unavailable
-        }
-      } else {
-        filtered.push(driver);
-      }
-    }
-    this._drivers = filtered;
-  }
 
   private _ensureAlive(): void {
     if (this._disposed) {
@@ -341,43 +260,126 @@ class AtomImpl<T> extends EventTarget implements Atom<T> {
     }
   }
 
-  private _safeDispatch(event: Event): void {
-    if (isBatching()) {
-      deferEvent(this.key, this._atomId, this, event);
-    } else {
-      try {
-        this.dispatchEvent(event);
-      } catch {
-        /* swallow listener errors */
+  private _requireDriver(): Driver {
+    if (!this._driver) {
+      throw new StorageError(`Atom "${this.key}" has no driver. Did you forget withDriver()?`);
+    }
+    return this._driver;
+  }
+
+  private _assertUniquePluginNames(): void {
+    const seen = new Set<string>();
+    for (const p of this._plugins) {
+      if (seen.has(p.name)) {
+        throw new StorageError(
+          `Duplicate plugin name "${p.name}" on atom — namespaced meta would collide (spec §8.4).`,
+        );
       }
+      seen.add(p.name);
     }
   }
 
-  private _dispatchChange(value: T | undefined): void {
-    this._safeDispatch(
-      new CustomEvent('change', {
-        detail: { value } satisfies AtomChangeEventDetail<T>,
-      }),
-    );
+  private _readCtx(
+    pluginName: string,
+    store: Record<string, Record<string, unknown>>,
+    errors: Error[],
+  ): ReadCtx {
+    return {
+      key: this.key,
+      atomId: this._atomId,
+      meta: createNamespacedMeta(pluginName, store),
+      reportError: (err: Error) => {
+        errors.push(err);
+      },
+    };
   }
 
-  private _dispatchDelete(): void {
-    this._safeDispatch(new Event('delete'));
+  private _writeCtx(
+    pluginName: string,
+    store: Record<string, Record<string, unknown>>,
+    errors: Error[],
+  ): WriteCtx {
+    return {
+      key: this.key,
+      atomId: this._atomId,
+      meta: createNamespacedMeta(pluginName, store),
+      reportError: (err: Error) => {
+        errors.push(err);
+      },
+    };
   }
 
-  private _dispatchError(error: Error): void {
-    this.dispatchEvent(
-      new CustomEvent('error', {
-        detail: { error } satisfies AtomErrorEventDetail,
-      }),
-    );
+  private _delCtx(errors: Error[]): DelCtx {
+    return {
+      key: this.key,
+      atomId: this._atomId,
+      reportError: (err: Error) => {
+        errors.push(err);
+      },
+    };
+  }
+
+  /**
+   * Flush collected non-fatal errors: fire each plugin's onError hook (priority
+   * order, swallowing hook throws — an observer must not break the operation),
+   * then dispatch the 'error' event for each. (spec §9.2: reportError = event
+   * only, non-fatal; §6.1: onError observes errors.)
+   */
+  private _emitCollected(errors: Error[]): void {
+    if (errors.length === 0) return;
+    const hookCtx = { key: this.key, atomId: this._atomId };
+    for (const err of errors) {
+      for (const plugin of this._plugins) {
+        if (!plugin.onError) continue;
+        try {
+          plugin.onError(err, hookCtx);
+        } catch {
+          // An observer hook throwing must not abort error flushing.
+        }
+      }
+      this._dispatcher.dispatchError(err);
+    }
+  }
+
+  /**
+   * Driver signal handler. Self-echo protection: ignore our own self-signals
+   * (we already dispatched in the set/del path). Peer atoms and external
+   * writes propagate as change/delete events. (spec §7.1, §9.3.)
+   */
+  private _onSignal(signal: ChangeSignal): void {
+    if (this._disposed) return;
+    if (signal.source === 'self' && this._selfWrites > 0) return;
+
+    if (signal.op === 'del') {
+      this._dispatcher.dispatchDelete(signal.source);
+      return;
+    }
+    // 'set' — read the new value from the driver (truth) and forward as change.
+    // Best-effort: a failure here is non-fatal (no caller to throw to); route
+    // it to the error event so observers see it.
+    void this._refreshFromSignal(signal.source);
+  }
+
+  private async _refreshFromSignal(source: 'self' | 'external'): Promise<void> {
+    if (this._disposed) return;
+    try {
+      const raw = await this._requireDriver().get(this.key);
+      const { value } = unwrap(raw);
+      if (this._disposed) return;
+      this._dispatcher.dispatchChange(value as T | undefined, source);
+    } catch (err) {
+      if (this._disposed) return;
+      this._dispatcher.dispatchError(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 }
 
 export function atom<T>(key: string, ...modifiers: AtomModifier<T>[]): Atom<T> {
-  let config = createEmptyConfig<T>();
-  for (const modifier of modifiers) {
-    config = modifier(config);
-  }
-  return new AtomImpl<T>(key, config);
+  return new AtomImpl<T>(key, ...modifiers);
+}
+
+export function defineAtom<T>(
+  ...preset: AtomModifier<T>[]
+): (key: string, ...more: AtomModifier<T>[]) => Atom<T> {
+  return (key: string, ...more: AtomModifier<T>[]) => new AtomImpl<T>(key, ...preset, ...more);
 }

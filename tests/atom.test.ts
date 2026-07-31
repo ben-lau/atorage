@@ -1,481 +1,601 @@
-import { atom } from '../src/atom';
-import { withDriver, withScope, withMiddleware } from '../src/modifiers';
-import { createScope } from '../src/scope';
+import { atom, defineAtom } from '../src/atom';
+import { withDriver, withPlugins, withScope } from '../src/modifiers';
 import { memoryDriver } from '../src/drivers/memory';
-import { AtomDisposedError } from '../src/errors';
-import type { MiddlewareFunction, MiddlewareWithHooks, Driver } from '../src/types';
+import { createScope } from '../src/scope';
+import { AtomDisposedError, StorageError, ValidationError } from '../src/errors';
+import type { AtomPlugin, Driver } from '../src/types';
 
+// ── helpers ──────────────────────────────────────
+/** A driver whose set rejects — used to assert fatal-throw + no error event. */
 function failingSetDriver(): Driver {
   return {
     name: 'failing-set',
     get: () => Promise.resolve(undefined),
-    set: () => Promise.reject(new Error('fail')),
+    set: () => Promise.reject(new Error('driver set boom')),
     del: () => Promise.resolve(),
     has: () => Promise.resolve(false),
-    keys: () => Promise.resolve([]),
-    dispose: () => Promise.resolve(),
   };
 }
 
-describe('atom', () => {
-  describe('basic CRUD', () => {
-    it('set then get returns value', async () => {
-      const driver = memoryDriver();
-      const a = atom('foo', withDriver(driver));
-
-      await a.set('hello');
-      await expect(a.get()).resolves.toBe('hello');
-
-      a.dispose();
-    });
-
-    it('get with no value returns undefined', async () => {
-      const a = atom('empty', withDriver(memoryDriver()));
-
-      await expect(a.get()).resolves.toBeUndefined();
-
-      a.dispose();
-    });
-
-    it('get returns undefined when empty, user applies ?? for default', async () => {
-      const a = atom('empty', withDriver(memoryDriver()));
-
-      const val = (await a.get()) ?? 'fallback';
-      expect(val).toBe('fallback');
-
-      a.dispose();
-    });
-
-    it('del removes value, has returns false', async () => {
-      const a = atom('foo', withDriver(memoryDriver()));
-
-      await a.set('hello');
-      await a.del();
-      await expect(a.has()).resolves.toBe(false);
-
-      a.dispose();
-    });
-
-    it('del resolves without returning a value', async () => {
-      const a = atom('foo', withDriver(memoryDriver()));
-
-      await a.set('hello');
-      await expect(a.del()).resolves.toBeUndefined();
-
-      a.dispose();
-    });
-
-    it('has returns true/false correctly', async () => {
-      const a = atom('foo', withDriver(memoryDriver()));
-
-      await expect(a.has()).resolves.toBe(false);
-      await a.set('hello');
-      await expect(a.has()).resolves.toBe(true);
-
-      a.dispose();
-    });
+// ── core CRUD ────────────────────────────────────
+describe('atom core CRUD', () => {
+  it('set and get round-trip', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    await a.set('hello');
+    expect(await a.get()).toBe('hello');
+    a.dispose();
   });
 
-  describe('update()', () => {
-    it('update reads previous value and writes new value', async () => {
-      const a = atom<number>('counter', withDriver(memoryDriver()));
-
-      await a.set(1);
-      await a.update((prev) => (prev ?? 0) + 1);
-      await expect(a.get()).resolves.toBe(2);
-
-      a.dispose();
-    });
-
-    it('update with undefined previous (no existing value)', async () => {
-      const a = atom<number>('counter', withDriver(memoryDriver()));
-
-      await a.update((prev) => (prev ?? 0) + 5);
-      await expect(a.get()).resolves.toBe(5);
-
-      a.dispose();
-    });
-
-    it('concurrent updates execute serially', async () => {
-      const order: number[] = [];
-      const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-      const a = atom<number>('counter', withDriver(memoryDriver()));
-
-      await a.set(0);
-
-      const first = a.update(async (prev) => {
-        order.push(1);
-        await delay(30);
-        return (prev ?? 0) + 1;
-      });
-      const second = a.update(async (prev) => {
-        order.push(2);
-        await delay(10);
-        return (prev ?? 0) + 10;
-      });
-
-      await Promise.all([first, second]);
-
-      expect(order).toEqual([1, 2]);
-      await expect(a.get()).resolves.toBe(11);
-
-      a.dispose();
-    });
-
-    it('update returns the new value', async () => {
-      const a = atom<number>('counter', withDriver(memoryDriver()));
-
-      await expect(a.update((prev) => (prev ?? 0) + 3)).resolves.toBe(3);
-
-      a.dispose();
-    });
+  it('get returns undefined for missing key', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    expect(await a.get()).toBeUndefined();
+    a.dispose();
   });
 
-  describe('middleware', () => {
-    it('middleware intercepts set (modifies value before driver)', async () => {
-      const doubler: MiddlewareFunction = async (ctx, next) => {
-        if (ctx.operation === 'set' && typeof ctx.value === 'number') {
-          ctx.value = ctx.value * 2;
-        }
-        await next();
-      };
-      const a = atom<number>('num', withDriver(memoryDriver()), withMiddleware(doubler));
-
-      await a.set(5);
-      await expect(a.get()).resolves.toBe(10);
-
-      a.dispose();
-    });
-
-    it('middleware intercepts get (modifies value after driver read)', async () => {
-      const suffixer: MiddlewareFunction = async (ctx, next) => {
-        await next();
-        if (ctx.operation === 'get' && typeof ctx.value === 'string') {
-          ctx.value = ctx.value + '!';
-        }
-      };
-      const a = atom<string>('msg', withDriver(memoryDriver()), withMiddleware(suffixer));
-
-      await a.set('hello');
-      await expect(a.get()).resolves.toBe('hello!');
-
-      a.dispose();
-    });
-
-    it('middleware onion order (multiple middleware execute in correct order)', async () => {
-      const order: string[] = [];
-      const mw1: MiddlewareFunction = async (_ctx, next) => {
-        order.push('mw1-before');
-        await next();
-        order.push('mw1-after');
-      };
-      const mw2: MiddlewareFunction = async (_ctx, next) => {
-        order.push('mw2-before');
-        await next();
-        order.push('mw2-after');
-      };
-      const a = atom('key', withDriver(memoryDriver()), withMiddleware(mw1, mw2));
-
-      await a.set('value');
-
-      expect(order).toEqual(['mw1-before', 'mw2-before', 'mw2-after', 'mw1-after']);
-
-      a.dispose();
-    });
-
-    it('middleware has() interception', async () => {
-      const hideAll: MiddlewareFunction = async (ctx, next) => {
-        await next();
-        if (ctx.operation === 'has') {
-          ctx.value = undefined;
-        }
-      };
-      const a = atom('key', withDriver(memoryDriver()), withMiddleware(hideAll));
-
-      await a.set('exists');
-      await expect(a.has()).resolves.toBe(false);
-
-      a.dispose();
-    });
-
-    it('MiddlewareWithHooks: onInit receives refresh capability', async () => {
-      const onInit = vi.fn();
-      const mw: MiddlewareWithHooks = {
-        handle: async (_ctx, next) => {
-          await next();
-        },
-        onInit,
-      };
-      const a = atom('shared', withDriver(memoryDriver()), withMiddleware(mw));
-
-      expect(onInit).toHaveBeenCalledOnce();
-      expect(typeof onInit.mock.calls[0]![0].refresh).toBe('function');
-
-      a.dispose();
-    });
-
-    it('MiddlewareWithHooks: onDispose is called on atom.dispose()', async () => {
-      const onDispose = vi.fn();
-      const mw: MiddlewareWithHooks = {
-        handle: async (_ctx, next) => {
-          await next();
-        },
-        onDispose,
-      };
-      const a = atom('key', withDriver(memoryDriver()), withMiddleware(mw));
-
-      a.dispose();
-      expect(onDispose).toHaveBeenCalledOnce();
-    });
+  it('has returns false for missing, true after set', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    expect(await a.has()).toBe(false);
+    await a.set('x');
+    expect(await a.has()).toBe(true);
+    a.dispose();
   });
 
-  describe('requestWriteback', () => {
-    it('middleware calls requestWriteback during get → triggers automatic set', async () => {
-      const writebackMw: MiddlewareFunction = async (ctx, next) => {
-        await next();
-        if (ctx.operation === 'get') {
-          ctx.value = 'computed';
-          ctx.requestWriteback();
-        }
-      };
-      const driver = memoryDriver();
-      const a = atom<string>('key', withDriver(driver), withMiddleware(writebackMw));
-
-      await expect(a.get()).resolves.toBe('computed');
-      await expect(a.get()).resolves.toBe('computed');
-
-      const stored = await driver.get('key');
-      expect(stored).toEqual({ $v: 'computed' });
-
-      a.dispose();
-    });
+  it('del removes value', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    await a.set('x');
+    await a.del();
+    expect(await a.get()).toBeUndefined();
+    expect(await a.has()).toBe(false);
+    a.dispose();
   });
 
-  describe('events', () => {
-    it("set dispatches 'change' event with value in detail", async () => {
-      const a = atom<string>('key', withDriver(memoryDriver()));
-      const listener = vi.fn();
-
-      a.addEventListener('change', listener);
-      await a.set('new-value');
-
-      expect(listener).toHaveBeenCalledOnce();
-      expect(listener.mock.calls[0][0].type).toBe('change');
-
-      a.dispose();
-    });
-
-    it("del dispatches 'delete' event", async () => {
-      const a = atom('key', withDriver(memoryDriver()));
-      const listener = vi.fn();
-
-      await a.set('value');
-      a.addEventListener('delete', listener);
-      await a.del();
-
-      expect(listener).toHaveBeenCalledOnce();
-      expect(listener.mock.calls[0][0].type).toBe('delete');
-
-      a.dispose();
-    });
-
-    it('change event detail contains the new value', async () => {
-      const a = atom<number>('key', withDriver(memoryDriver()));
-      let detail: { value: number | undefined } | undefined;
-
-      a.addEventListener('change', (event) => {
-        detail = (event as CustomEvent).detail;
-      });
-      await a.set(42);
-
-      expect(detail).toEqual({ value: 42 });
-
-      a.dispose();
-    });
+  it('set(undefined) throws StorageError (use del to remove)', async () => {
+    const a = atom<string | undefined>('k', withDriver(memoryDriver()));
+    await expect(a.set(undefined)).rejects.toThrow(StorageError);
+    a.dispose();
   });
 
-  describe('same-key multi-instance (no implicit sync)', () => {
-    it('two atoms with same key+driver do not sync without sync middleware', async () => {
-      const driver = memoryDriver();
-      const a1 = atom<string>('shared', withDriver(driver));
-      const a2 = atom<string>('shared', withDriver(driver));
-      const changes2: unknown[] = [];
-
-      a2.addEventListener('change', (event) => {
-        changes2.push((event as CustomEvent).detail.value);
-      });
-
-      await a1.set('synced');
-
-      expect(changes2).toEqual([]);
-      expect(await a2.get()).toBe('synced');
-
-      a1.dispose();
-      a2.dispose();
-    });
-
-    it('the source atom only gets its own change event', async () => {
-      const driver = memoryDriver();
-      const a1 = atom<string>('shared', withDriver(driver));
-      const a2 = atom<string>('shared', withDriver(driver));
-      const changes1: unknown[] = [];
-
-      a1.addEventListener('change', (event) => {
-        changes1.push((event as CustomEvent).detail.value);
-      });
-
-      await a1.set('once');
-
-      expect(changes1).toEqual(['once']);
-
-      a1.dispose();
-      a2.dispose();
-    });
+  it('no driver throws on get', async () => {
+    const a = atom<string>('k');
+    await expect(a.get()).rejects.toThrow(StorageError);
+    a.dispose();
   });
 
-  describe('scope', () => {
-    it('withScope prefixes the key (scope name + ":" + key)', async () => {
-      const scope = createScope('app');
-      const a = atom('user', withDriver(memoryDriver()), withScope(scope));
-
-      expect(a.key).toBe('app:user');
-
-      a.dispose();
-    });
-
-    it('multiple scopes: key is "scope1:scope2:key"', async () => {
-      const scope1 = createScope('scope1');
-      const scope2 = createScope('scope2');
-      const a = atom('key', withDriver(memoryDriver()), withScope(scope1, scope2));
-
-      expect(a.key).toBe('scope1:scope2:key');
-
-      a.dispose();
-    });
-
-    it('scope.clear() triggers atom.del() (value removed from driver)', async () => {
-      const driver = memoryDriver();
-      const scope = createScope('app');
-      const a = atom('user', withDriver(driver), withScope(scope));
-
-      await a.set('data');
-      await expect(a.has()).resolves.toBe(true);
-
-      await scope.clear();
-
-      await expect(a.has()).resolves.toBe(false);
-      await expect(driver.get('app:user')).resolves.toBeUndefined();
-
-      a.dispose();
-    });
-
-    it('after dispose, scope.clear() does NOT trigger del', async () => {
-      const driver = memoryDriver();
-      const scope = createScope('app');
-      const a = atom('user', withDriver(driver), withScope(scope));
-
-      await a.set('data');
-      a.dispose();
-
-      await scope.clear();
-
-      const stored = await driver.get('app:user');
-      expect(stored).toEqual({ $v: 'data' });
-    });
+  it('no driver throws on set', async () => {
+    const a = atom<string>('k');
+    await expect(a.set('x')).rejects.toThrow(StorageError);
+    a.dispose();
   });
 
-  describe('driver degradation', () => {
-    it('withDriver([driver1, driver2]): writes to first, reads from first', async () => {
-      const driver1 = memoryDriver();
-      const driver2 = memoryDriver();
-      const a = atom('key', withDriver([driver1, driver2]));
-
-      await a.set('primary');
-      await expect(a.get()).resolves.toBe('primary');
-      expect(await driver1.get('key')).toEqual({ $v: 'primary' });
-      expect(await driver2.get('key')).toBeUndefined();
-
-      a.dispose();
-    });
-
-    it('when first driver fails on set, falls back to second', async () => {
-      const driver1 = failingSetDriver();
-      const driver2 = memoryDriver();
-      const a = atom('key', withDriver([driver1, driver2]));
-
-      await a.set('fallback');
-      await expect(a.get()).resolves.toBe('fallback');
-      expect(await driver2.get('key')).toEqual({ $v: 'fallback' });
-
-      a.dispose();
-    });
-
-    it('when first driver fails on set but fallback succeeds, dispatches error event', async () => {
-      const driver1 = failingSetDriver();
-      const driver2 = memoryDriver();
-      const a = atom('key', withDriver([driver1, driver2]));
-
-      const errors: Error[] = [];
-      a.addEventListener('error', ((e: CustomEvent) => {
-        errors.push(e.detail.error);
-      }) as EventListener);
-
-      await a.set('fallback');
-
-      expect(errors).toHaveLength(1);
-      expect(errors[0].message).toBe('fail');
-      await expect(a.get()).resolves.toBe('fallback');
-
-      a.dispose();
-    });
+  it('atom has readonly key', () => {
+    const a = atom<string>('mykey', withDriver(memoryDriver()));
+    expect(a.key).toBe('mykey');
+    a.dispose();
   });
 
-  describe('dispose()', () => {
-    it('after dispose, get/set/del/has/update all throw AtomDisposedError', async () => {
-      const a = atom<number>('key', withDriver(memoryDriver()));
+  it('get always does I/O (no memory cache between calls)', async () => {
+    const d = memoryDriver();
+    const a = atom<string>('k', withDriver(d));
+    await a.set('first');
+    // Externally mutate the driver store via a second atom on the same driver.
+    const b = atom<string>('k', withDriver(d));
+    await b.set('second');
+    // a.get must reflect the new value — it does NOT cache 'first'.
+    expect(await a.get()).toBe('second');
+    a.dispose();
+    b.dispose();
+  });
+});
 
-      await a.set(1);
-      a.dispose();
-
-      await expect(a.get()).rejects.toThrow(AtomDisposedError);
-      await expect(a.set(2)).rejects.toThrow(AtomDisposedError);
-      await expect(a.del()).rejects.toThrow(AtomDisposedError);
-      await expect(a.has()).rejects.toThrow(AtomDisposedError);
-      await expect(a.update((v) => (v ?? 0) + 1)).rejects.toThrow(AtomDisposedError);
-    });
-
-    it('dispose is idempotent (calling twice does not throw)', () => {
-      const a = atom('key', withDriver(memoryDriver()));
-
-      expect(() => {
-        a.dispose();
-        a.dispose();
-      }).not.toThrow();
-    });
+// ── dispose ──────────────────────────────────────
+describe('atom dispose', () => {
+  it('dispose makes atom throw on get', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    a.dispose();
+    await expect(a.get()).rejects.toThrow(AtomDisposedError);
   });
 
-  describe('getMeta()', () => {
-    it('getMeta returns undefined when no value stored', async () => {
-      const a = atom('key', withDriver(memoryDriver()));
+  it('dispose makes atom throw on set', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    a.dispose();
+    await expect(a.set('x')).rejects.toThrow(AtomDisposedError);
+  });
 
-      await expect(a.getMeta()).resolves.toBeUndefined();
+  it('dispose makes atom throw on del', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    a.dispose();
+    await expect(a.del()).rejects.toThrow(AtomDisposedError);
+  });
 
-      a.dispose();
+  it('dispose is idempotent', () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    a.dispose();
+    expect(() => a.dispose()).not.toThrow();
+  });
+
+  it('dispose unregisters from driver (no signals after dispose)', async () => {
+    const d = memoryDriver();
+    const a = atom<string>('k', withDriver(d));
+    const listener = vi.fn();
+    a.addEventListener('change', listener);
+    a.dispose();
+    // a second atom writing the same key must not wake the disposed atom.
+    const b = atom<string>('k', withDriver(d));
+    await b.set('post-dispose');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(listener).not.toHaveBeenCalled();
+    b.dispose();
+  });
+});
+
+// ── events ───────────────────────────────────────
+describe('atom events', () => {
+  it('set fires change event with source self', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    const listener = vi.fn();
+    a.addEventListener('change', listener);
+
+    await a.set('x');
+
+    expect(listener).toHaveBeenCalledOnce();
+    const event = listener.mock.calls[0]![0] as CustomEvent;
+    expect(event.detail).toEqual({ value: 'x', source: 'self' });
+    a.dispose();
+  });
+
+  it('two same-value writes both fire change (no content dedupe)', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    const listener = vi.fn();
+    a.addEventListener('change', listener);
+
+    await a.set('same');
+    await a.set('same');
+
+    expect(listener).toHaveBeenCalledTimes(2);
+    a.dispose();
+  });
+
+  it('del fires delete event with source self', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    await a.set('x');
+    const listener = vi.fn();
+    a.addEventListener('delete', listener);
+
+    await a.del();
+
+    expect(listener).toHaveBeenCalledOnce();
+    const event = listener.mock.calls[0]![0] as CustomEvent;
+    expect(event.detail).toEqual({ source: 'self' });
+    a.dispose();
+  });
+
+  it('cross-instance: peer atom receives change via driver self signal', async () => {
+    const d = memoryDriver();
+    const a = atom<string>('k', withDriver(d));
+    const b = atom<string>('k', withDriver(d));
+    const listener = vi.fn();
+    b.addEventListener('change', listener);
+
+    await a.set('hello');
+
+    // b receives the driver's source:'self' signal; b._selfWrites === 0 so it
+    // dispatches a change (self-echo protection only filters the writer itself).
+    await new Promise((r) => setTimeout(r, 10));
+    expect(listener).toHaveBeenCalledOnce();
+    const event = listener.mock.calls[0]![0] as CustomEvent;
+    expect(event.detail.value).toBe('hello');
+    a.dispose();
+    b.dispose();
+  });
+
+  it('writer atom ignores its own self signal (no double change)', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    const listener = vi.fn();
+    a.addEventListener('change', listener);
+
+    await a.set('once');
+
+    // Exactly one change: dispatched in the set path. The driver's self signal
+    // back to a is ignored because _selfWrites > 0 at emit time.
+    expect(listener).toHaveBeenCalledOnce();
+    a.dispose();
+  });
+
+  it('listener throwing does not break set (atom layer swallows)', async () => {
+    const a = atom<string>('k', withDriver(memoryDriver()));
+    // The listener throws VERBATIM (no inner try/catch) so the throw genuinely
+    // reaches Node's EventTarget machinery. This is the same unavoidable
+    // vitest 4.1.10 uncaught-exception noise documented in
+    // tests/core/dispatch.test.ts ("listener throwing does not affect dispatch"):
+    // Node's kHybridDispatch reports the throw as a process uncaught exception
+    // and dispatchEvent does NOT throw, so EventDispatcher._safeDispatch cannot
+    // catch it. The noise is NOT a test failure. Silencing it (swallowing inside
+    // the listener) would make this test vacuous. Kept honest, per Task 4's
+    // precedent. The two assertions below are the load-bearing checks: set
+    // resolves and the value persists despite the throwing listener.
+    a.addEventListener('change', () => {
+      throw new Error('listener boom');
     });
 
-    it('getMeta returns meta when middleware wrote meta', async () => {
-      const withMeta: MiddlewareFunction = async (ctx, next) => {
-        if (ctx.operation === 'set') {
-          ctx.meta = { ...ctx.meta, source: 'middleware' };
-        }
-        await next();
-      };
-      const a = atom('key', withDriver(memoryDriver()), withMiddleware(withMeta));
+    await expect(a.set('x')).resolves.toBeUndefined();
+    expect(await a.get()).toBe('x');
+    a.dispose();
+  });
+});
 
-      await a.set('value');
-      await expect(a.getMeta()).resolves.toEqual({ source: 'middleware' });
+// ── plugin hooks ─────────────────────────────────
+describe('atom plugin hooks', () => {
+  it('beforeWrite can transform value', async () => {
+    const shared = memoryDriver();
+    const upper: AtomPlugin<string> = {
+      name: 'upper',
+      beforeWrite(value) {
+        return value.toUpperCase();
+      },
+    };
+    const a = atom<string>('k', withDriver(shared), withPlugins(upper));
+    await a.set('hello');
+    a.dispose();
 
-      a.dispose();
+    const raw = await shared.get('k');
+    expect(raw).toEqual({ $v: 'HELLO' });
+  });
+
+  it('afterRead can transform value', async () => {
+    const addSuffix: AtomPlugin<string> = {
+      name: 'suffix',
+      afterRead(raw) {
+        return raw !== undefined ? `${raw}!` : undefined;
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(addSuffix));
+    await a.set('hi');
+    expect(await a.get()).toBe('hi!');
+    a.dispose();
+  });
+
+  it('beforeWrite throwing blocks set (fatal, no error event)', async () => {
+    const validator: AtomPlugin<string> = {
+      name: 'validator',
+      beforeWrite(value) {
+        if (value === 'bad') throw new ValidationError('bad value', 'k', value);
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(validator));
+    const errorListener = vi.fn();
+    a.addEventListener('error', errorListener);
+
+    await a.set('good');
+    await expect(a.set('bad')).rejects.toThrow(ValidationError);
+    // value unchanged
+    expect(await a.get()).toBe('good');
+    // fatal throw must NOT fire an error event
+    expect(errorListener).not.toHaveBeenCalled();
+    a.dispose();
+  });
+
+  it('beforeRead can short-circuit (escape hatch, skips driver)', async () => {
+    const offline: AtomPlugin<string> = {
+      name: 'offline',
+      beforeRead() {
+        return 'cached-fallback';
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(offline));
+    expect(await a.get()).toBe('cached-fallback');
+    a.dispose();
+  });
+
+  it('plugin priority controls hook order (ascending)', async () => {
+    const order: string[] = [];
+    const first: AtomPlugin<string> = {
+      name: 'first',
+      priority: 0,
+      beforeWrite(v) {
+        order.push('first');
+        return v;
+      },
+    };
+    const second: AtomPlugin<string> = {
+      name: 'second',
+      priority: 10,
+      beforeWrite(v) {
+        order.push('second');
+        return v;
+      },
+    };
+    // second declared first, but first has lower priority → runs first
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(second, first));
+    await a.set('x');
+    expect(order).toEqual(['first', 'second']);
+    a.dispose();
+  });
+
+  it('equal priority is stable (declaration order preserved)', async () => {
+    const order: string[] = [];
+    const make = (name: string): AtomPlugin<string> => ({
+      name,
+      beforeWrite(v) {
+        order.push(name);
+        return v;
+      },
     });
+    const a = atom<string>(
+      'k',
+      withDriver(memoryDriver()),
+      withPlugins(make('a'), make('b'), make('c')),
+    );
+    await a.set('x');
+    expect(order).toEqual(['a', 'b', 'c']);
+    a.dispose();
+  });
+
+  it('meta namespacing isolates plugins (per-plugin ctx.meta bound by name)', async () => {
+    const seenMeta: Record<string, unknown> = {};
+    const ttl: AtomPlugin<string> = {
+      name: 'ttl',
+      beforeWrite(value, ctx) {
+        ctx.meta.set({ exp: 123 });
+        return value;
+      },
+      afterRead(raw, ctx) {
+        seenMeta.ttl = ctx.meta.get();
+        return raw;
+      },
+    };
+    const enc: AtomPlugin<string> = {
+      name: 'encrypt',
+      beforeWrite(value, ctx) {
+        ctx.meta.set({ alg: 'AES' });
+        return value;
+      },
+      afterRead(raw, ctx) {
+        seenMeta.encrypt = ctx.meta.get();
+        return raw;
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(ttl, enc));
+    await a.set('x');
+    await a.get();
+
+    expect(seenMeta.ttl).toEqual({ exp: 123 });
+    expect(seenMeta.encrypt).toEqual({ alg: 'AES' });
+    a.dispose();
+  });
+
+  it('afterWrite observer fires after driver write', async () => {
+    const seen: string[] = [];
+    const obs: AtomPlugin<string> = {
+      name: 'obs',
+      afterWrite(value) {
+        seen.push(value);
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(obs));
+    await a.set('v1');
+    await a.set('v2');
+    expect(seen).toEqual(['v1', 'v2']);
+    a.dispose();
+  });
+
+  it('beforeDelete/afterDelete fire on del', async () => {
+    const log: string[] = [];
+    const p: AtomPlugin<string> = {
+      name: 'del-obs',
+      beforeDelete() {
+        log.push('before');
+      },
+      afterDelete() {
+        log.push('after');
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(p));
+    await a.set('x');
+    await a.del();
+    expect(log).toEqual(['before', 'after']);
+    a.dispose();
+  });
+
+  it('beforeDelete throwing blocks del (fatal)', async () => {
+    const p: AtomPlugin<string> = {
+      name: 'guard',
+      beforeDelete() {
+        throw new Error('no delete');
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(p));
+    await a.set('x');
+    await expect(a.del()).rejects.toThrow('no delete');
+    // value still present
+    expect(await a.has()).toBe(true);
+    a.dispose();
+  });
+});
+
+// ── error model (throw vs event) ─────────────────
+describe('atom error separation', () => {
+  it('driver all-fail throws to caller (fatal, no error event)', async () => {
+    const a = atom<string>('k', withDriver(failingSetDriver()));
+    const errorListener = vi.fn();
+    a.addEventListener('error', errorListener);
+
+    await expect(a.set('x')).rejects.toThrow('driver set boom');
+    expect(errorListener).not.toHaveBeenCalled();
+    a.dispose();
+  });
+
+  it('reportError fires error event but operation continues (non-fatal)', async () => {
+    const reporter: AtomPlugin<string> = {
+      name: 'reporter',
+      afterWrite(_value, ctx) {
+        ctx.reportError(new Error('suspicious write'));
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(reporter));
+    const errorListener = vi.fn();
+    a.addEventListener('error', errorListener);
+
+    await a.set('x'); // does not throw
+    expect(await a.get()).toBe('x');
+    expect(errorListener).toHaveBeenCalledOnce();
+    const event = errorListener.mock.calls[0]![0] as CustomEvent;
+    expect((event.detail as { error: Error }).error.message).toBe('suspicious write');
+    a.dispose();
+  });
+
+  it('onError hook fires for collected errors in priority order', async () => {
+    const seen: string[] = [];
+    const first: AtomPlugin<string> = {
+      name: 'first',
+      priority: 0,
+      onError(err) {
+        seen.push(`first:${err.message}`);
+      },
+    };
+    const second: AtomPlugin<string> = {
+      name: 'second',
+      priority: 10,
+      afterWrite(_v, ctx) {
+        ctx.reportError(new Error('reported'));
+      },
+      onError(err) {
+        seen.push(`second:${err.message}`);
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(second, first));
+    await a.set('x');
+    expect(seen).toEqual(['first:reported', 'second:reported']);
+    a.dispose();
+  });
+
+  it('onError hook throwing is swallowed (observer must not break operation)', async () => {
+    const bomb: AtomPlugin<string> = {
+      name: 'bomb',
+      afterWrite(_v, ctx) {
+        ctx.reportError(new Error('reported'));
+      },
+      onError() {
+        throw new Error('onError boom');
+      },
+    };
+    const a = atom<string>('k', withDriver(memoryDriver()), withPlugins(bomb));
+    await expect(a.set('x')).resolves.toBeUndefined();
+    expect(await a.get()).toBe('x');
+    a.dispose();
+  });
+});
+
+// ── scope integration ────────────────────────────
+describe('atom scope integration', () => {
+  it('scope prefixes the atom key', async () => {
+    const s = createScope('auth');
+    const a = atom<string>('token', withScope(s), withDriver(memoryDriver()));
+    expect(a.key).toBe('auth:token');
+    a.dispose();
+    s.dispose();
+  });
+
+  it('nested scope prefixes compose', () => {
+    const parent = createScope('app');
+    const child = createScope('session', parent);
+    const a = atom<string>('token', withScope(child), withDriver(memoryDriver()));
+    expect(a.key).toBe('app:session:token');
+    a.dispose();
+    parent.dispose();
+    child.dispose();
+  });
+
+  it('scope.clear runs the atom cleaner (del)', async () => {
+    const d = memoryDriver();
+    const s = createScope('auth');
+    const a = atom<string>('token', withScope(s), withDriver(d));
+    await a.set('xyz');
+    expect(await d.has('auth:token')).toBe(true);
+
+    const result = await s.clear();
+    expect(result.errors).toEqual([]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await d.has('auth:token')).toBe(false);
+    a.dispose();
+    s.dispose();
+  });
+
+  it('scope.dispose({destroyAtoms:true}) runs cleaners', async () => {
+    const d = memoryDriver();
+    const s = createScope('auth');
+    const a = atom<string>('token', withScope(s), withDriver(d));
+    await a.set('xyz');
+
+    s.dispose({ destroyAtoms: true });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await d.has('auth:token')).toBe(false);
+    a.dispose();
+  });
+
+  it('scope.dispose without destroyAtoms does NOT clear data', async () => {
+    const d = memoryDriver();
+    const s = createScope('auth');
+    const a = atom<string>('token', withScope(s), withDriver(d));
+    await a.set('xyz');
+
+    s.dispose();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await d.has('auth:token')).toBe(true);
+    a.dispose();
+  });
+
+  it('atom.dispose unregisters its scope cleaner (later scope.clear is no-op for it)', async () => {
+    const d = memoryDriver();
+    const s = createScope('auth');
+    const a = atom<string>('token', withScope(s), withDriver(d));
+    await a.set('xyz');
+    a.dispose(); // unregister cleaner
+
+    const result = await s.clear();
+    expect(result.errors).toEqual([]);
+    // data untouched because cleaner was unregistered
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await d.has('auth:token')).toBe(true);
+    s.dispose();
+  });
+});
+
+// ── plugin registration guards ───────────────────
+describe('atom plugin guards', () => {
+  it('two same-name plugins throw at construction (namespace collision)', () => {
+    const p1: AtomPlugin<string> = { name: 'dup' };
+    const p2: AtomPlugin<string> = { name: 'dup' };
+    expect(() => atom<string>('k', withDriver(memoryDriver()), withPlugins(p1, p2))).toThrow(
+      StorageError,
+    );
+  });
+});
+
+// ── defineAtom ───────────────────────────────────
+describe('defineAtom', () => {
+  it('defineAtom presets modifiers and merges more at call', async () => {
+    const d = memoryDriver();
+    const presetToken = defineAtom<string>(withDriver(d));
+    const a = presetToken('session');
+    await a.set('v');
+    expect(await a.get()).toBe('v');
+    expect(a.key).toBe('session');
+    a.dispose();
+  });
+
+  it('defineAtom presets plugins too', async () => {
+    const upper: AtomPlugin<string> = {
+      name: 'upper',
+      beforeWrite(v) {
+        return v.toUpperCase();
+      },
+    };
+    const shared = memoryDriver();
+    const makeUpperAtom = defineAtom<string>(withDriver(shared), withPlugins(upper));
+    const a = makeUpperAtom('k');
+    await a.set('hi');
+    a.dispose();
+    const raw = await shared.get('k');
+    expect(raw).toEqual({ $v: 'HI' });
   });
 });
