@@ -1,51 +1,66 @@
-import type { BatchOp, Driver } from '../types';
+import type { ChangeSignal, Driver, Raw } from '../types';
+
+interface Subscriber {
+  key: string;
+  fn: (signal: ChangeSignal) => void;
+}
 
 export function memoryDriver(): Driver {
-  const store = new Map<string, unknown>();
+  const store = new Map<string, Raw>();
+  const subscribers = new Set<Subscriber>();
+
+  function emit(signal: ChangeSignal): void {
+    for (const sub of subscribers) {
+      if (sub.key === signal.key) {
+        sub.fn(signal);
+      }
+    }
+  }
 
   return {
     name: 'memory',
 
-    get(key: string): Promise<unknown> {
-      return Promise.resolve(store.get(key));
+    async get(key: string): Promise<Raw | undefined> {
+      return store.get(key);
     },
 
-    set(key: string, value: unknown): Promise<void> {
-      store.set(key, value);
-      return Promise.resolve();
+    async set(key: string, raw: Raw): Promise<void> {
+      store.set(key, raw);
+      // §7.1: self signal dispatched SYNCHRONOUSLY within the async body,
+      // before the returned promise resolves. The atom layer relies on this
+      // ordering (its _selfWrites counter is still incremented at this point).
+      emit({ key, op: 'set', source: 'self' });
     },
 
-    del(key: string): Promise<void> {
+    async del(key: string): Promise<void> {
       store.delete(key);
-      return Promise.resolve();
+      emit({ key, op: 'del', source: 'self' });
     },
 
-    has(key: string): Promise<boolean> {
-      return Promise.resolve(store.has(key));
+    async has(key: string): Promise<boolean> {
+      return store.has(key);
     },
 
-    keys(prefix?: string): Promise<string[]> {
-      const allKeys = [...store.keys()];
-      if (prefix === undefined) {
-        return Promise.resolve(allKeys);
-      }
-      return Promise.resolve(allKeys.filter((key) => key.startsWith(prefix)));
+    async keys(prefix?: string): Promise<string[]> {
+      const all = [...store.keys()];
+      return prefix ? all.filter((k) => k.startsWith(prefix)) : all;
     },
 
-    dispose(): Promise<void> {
+    available(): boolean {
+      return true;
+    },
+
+    dispose(): void {
       store.clear();
-      return Promise.resolve();
+      subscribers.clear();
     },
 
-    batch(ops: BatchOp[]): Promise<void> {
-      for (const op of ops) {
-        if (op.type === 'set') {
-          store.set(op.key, op.value);
-        } else {
-          store.delete(op.key);
-        }
-      }
-      return Promise.resolve();
+    subscribe(key: string, fn: (signal: ChangeSignal) => void): () => void {
+      const sub: Subscriber = { key, fn };
+      subscribers.add(sub);
+      return () => {
+        subscribers.delete(sub);
+      };
     },
   };
 }
