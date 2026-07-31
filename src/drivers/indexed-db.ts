@@ -1,8 +1,8 @@
-import type { BatchOp, Driver } from '../types';
+import type { ChangeSignal, Driver, Raw } from '../types';
 
 export interface IndexedDBDriverOptions {
-  dbName?: string; // default: 'atorage'
-  storeName?: string; // default: 'kv'
+  dbName?: string;
+  storeName?: string;
 }
 
 interface DbPoolEntry {
@@ -91,11 +91,25 @@ async function ensureDb(dbName: string, storeName: string): Promise<IDBDatabase>
   return db;
 }
 
+interface Subscriber {
+  key: string;
+  fn: (signal: ChangeSignal) => void;
+}
+
 export function indexedDBDriver(options?: IndexedDBDriverOptions): Driver {
   const dbName = options?.dbName ?? 'atorage';
   const storeName = options?.storeName ?? 'kv';
   const holder = {};
   let acquired = false;
+  const subscribers = new Set<Subscriber>();
+
+  function emit(signal: ChangeSignal): void {
+    for (const sub of subscribers) {
+      if (sub.key === signal.key) {
+        sub.fn(signal);
+      }
+    }
+  }
 
   function getDB(): Promise<IDBDatabase> {
     const pool = getPool(dbName);
@@ -128,35 +142,43 @@ export function indexedDBDriver(options?: IndexedDBDriverOptions): Driver {
 
   return {
     name: 'indexedDB',
-    backendId: `indexedDB:${dbName}/${storeName}`,
 
-    available() {
+    available(): boolean {
       return typeof indexedDB !== 'undefined';
     },
 
-    async get(key) {
+    async get(key: string): Promise<Raw | undefined> {
       const store = await tx('readonly');
       const value = await req(store.get(key));
-      return value === undefined ? undefined : value;
+      return value === undefined ? undefined : (value as Raw);
     },
 
-    async set(key, value) {
+    // §7.1: the self signal is dispatched SYNCHRONOUSLY inside set()'s body,
+    // after the put-request await resolves but BEFORE set() itself resolves.
+    // For IDB the put is genuinely async (transaction commit spans event
+    // loops), so unlike memory/localStorage the signal cannot fire before
+    // the first await — but it still fires before set() resolves, which is
+    // what the atom's _selfWrites counter relies on (the counter is still
+    // > 0 at emit time because set()'s `finally` has not run).
+    async set(key: string, raw: Raw): Promise<void> {
       const store = await tx('readwrite');
-      await req(store.put(value, key));
+      await req(store.put(raw, key));
+      emit({ key, op: 'set', source: 'self' });
     },
 
-    async del(key) {
+    async del(key: string): Promise<void> {
       const store = await tx('readwrite');
       await req(store.delete(key));
+      emit({ key, op: 'del', source: 'self' });
     },
 
-    async has(key) {
+    async has(key: string): Promise<boolean> {
       const store = await tx('readonly');
       const count = await req(store.count(key));
       return count > 0;
     },
 
-    async keys(prefix?) {
+    async keys(prefix?: string): Promise<string[]> {
       const store = await tx('readonly');
       const allKeys = await req(store.getAllKeys());
       const stringKeys = allKeys.filter((k): k is string => typeof k === 'string');
@@ -164,11 +186,10 @@ export function indexedDBDriver(options?: IndexedDBDriverOptions): Driver {
       return stringKeys.filter((k) => k.startsWith(prefix));
     },
 
-    async dispose() {
-      // Drop interest synchronously so concurrent get/set cannot take the
-      // fast path on a connection this dispose is about to close.
+    async dispose(): Promise<void> {
       const wasAcquired = acquired;
       acquired = false;
+      subscribers.clear();
       await enqueue(dbName, async () => {
         const pool = getPool(dbName);
         if (wasAcquired) {
@@ -181,21 +202,12 @@ export function indexedDBDriver(options?: IndexedDBDriverOptions): Driver {
       });
     },
 
-    async batch(ops: BatchOp[]) {
-      const db = await getDB();
-      return new Promise<void>((resolve, reject) => {
-        const transaction = db.transaction(storeName, 'readwrite');
-        const store = transaction.objectStore(storeName);
-        for (const op of ops) {
-          if (op.type === 'set') {
-            store.put(op.value, op.key);
-          } else {
-            store.delete(op.key);
-          }
-        }
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => reject(transaction.error);
-      });
+    subscribe(key: string, fn: (signal: ChangeSignal) => void): () => void {
+      const sub: Subscriber = { key, fn };
+      subscribers.add(sub);
+      return () => {
+        subscribers.delete(sub);
+      };
     },
   };
 }
