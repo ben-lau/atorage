@@ -8,6 +8,7 @@ export default defineConfig({
     'utils/index': 'src/utils/index.ts',
     'debug/index': 'src/debug/index.ts',
     'test/index': 'src/test/index.ts',
+    'plugins/index': 'src/plugins/index.ts',
   },
   format: ['esm', 'cjs'],
   dts: true,

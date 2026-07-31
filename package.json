@@ -66,6 +66,16 @@
         "types": "./dist/test/index.d.cts",
         "default": "./dist/test/index.cjs"
       }
+    },
+    "./plugins": {
+      "import": {
+        "types": "./dist/plugins/index.d.ts",
+        "default": "./dist/plugins/index.mjs"
+      },
+      "require": {
+        "types": "./dist/plugins/index.d.cts",
+        "default": "./dist/plugins/index.cjs"
+      }
     }
   },
   "files": [
@@ -101,6 +111,10 @@
     },
     {
       "path": "dist/drivers/index.mjs",
+      "limit": "8 kB"
+    },
+    {
+      "path": "dist/plugins/index.mjs",
       "limit": "8 kB"
     }
   ],
