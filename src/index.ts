@@ -1,25 +1,23 @@
-export { atom } from './atom';
-export { batch } from './batch';
-export { defineAtom } from './define-atom';
+export { atom, defineAtom } from './atom';
 export { createScope } from './scope';
-export { withDriver, withScope, withMiddleware, withPreMiddleware } from './modifiers';
-
-export { AtomDisposedError, StorageError } from './errors';
+export { withDriver, withScope, withPlugins } from './modifiers';
+export { StorageError, AtomDisposedError, ValidationError } from './errors';
 
 export type {
   Atom,
-  AtomModifier,
   AtomConfig,
+  AtomModifier,
+  AtomPlugin,
   AtomChangeEventDetail,
+  AtomDeleteEventDetail,
   AtomErrorEventDetail,
+  ChangeSignal,
   ClearResult,
+  DelCtx,
   Driver,
-  BatchOp,
-  Middleware,
-  MiddlewareFunction,
-  MiddlewareWithHooks,
-  MiddlewareContext,
-  MiddlewareInit,
-  MiddlewareNext,
+  NamespacedMeta,
+  Raw,
+  ReadCtx,
   Scope,
+  WriteCtx,
 } from './types';
