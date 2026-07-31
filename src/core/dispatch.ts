@@ -9,9 +9,14 @@ import type { AtomChangeEventDetail, AtomDeleteEventDetail, AtomErrorEventDetail
  * no flush() — events are dispatched synchronously and immediately.
  *
  * The only job: forward change/delete/error events to an EventTarget with
- * the `source` field ('self' | 'external') in the payload, and wrap
- * listener errors in try/catch so a throwing listener does not break the
- * operation.
+ * the `source` field ('self' | 'external') in the payload. Note that on a
+ * standard EventTarget a listener throw is NOT a synchronous exception here
+ * and is NOT caught by _safeDispatch: dispatchEvent returns normally and
+ * subsequent listeners still run, while Node's internal kHybridDispatch
+ * reports the throw as a process uncaught exception. The atom layer is the
+ * real sandbox for listener throws; _safeDispatch's try/catch is a defensive
+ * belt-and-suspenders guard for a custom EventTarget subclass that overrides
+ * dispatchEvent to throw synchronously.
  */
 export class EventDispatcher {
   private _target: EventTarget;
@@ -49,7 +54,12 @@ export class EventDispatcher {
     try {
       this._target.dispatchEvent(event);
     } catch {
-      // swallow listener errors — must not affect the operation
+      // Defensive guard for a custom EventTarget subclass that overrides
+      // dispatchEvent to throw synchronously. Standard listener throws are
+      // NOT caught here: on Node's EventTarget, dispatchEvent returns normally
+      // (other listeners still run) and the throw is reported by
+      // kHybridDispatch as a process uncaught exception — which is why the
+      // atom layer is the real sandbox for listener throws.
     }
   }
 }
