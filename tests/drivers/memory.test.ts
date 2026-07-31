@@ -107,42 +107,40 @@ test('available returns true', async () => {
   expect(await d.available!()).toBe(true);
 });
 
-// §7.1 contract: self signal must dispatch SYNCHRONOUSLY before set/del resolve.
-// The atom layer increments _selfWrites before awaiting set, decrements after.
-// If the driver deferred the self-signal past resolve, the counter would already
-// be 0 and the atom would treat its own write as a peer write (wasted driver.get).
-test('set: self signal fires synchronously before set resolves', async () => {
+// §7.1 contract: the self signal must dispatch SYNCHRONOUSLY DURING the
+// set/del call body — before the returned promise resolves. The atom layer
+// increments _selfWrites before awaiting set and decrements after; if the
+// driver deferred the self-signal past resolve (e.g. via queueMicrotask or
+// Promise.resolve().then), the counter would already be 0 and the atom would
+// treat its own write as a peer write (wasted driver.get).
+//
+// The NO-AWAIT shape below is the ONLY form that distinguishes sync-in-body
+// from deferred-emit. Awaiting `d.set(...)` (or chaining `.then`) makes the
+// test vacuous: a microtask scheduled during set()'s body runs before the
+// await resumes (resumption is itself a later microtask), so even a deferred
+// emit would set the flag to true by assertion time. Do NOT "fix" these tests
+// by adding `await` — that reintroduces the vacuousness the reviewer found.
+test('set: self signal fires synchronously DURING the set call (no await)', () => {
   const d = memoryDriver();
-  let firedBeforeResolve = false;
+  let firedDuringCall = false;
   d.subscribe!('k', () => {
-    firedBeforeResolve = true;
+    firedDuringCall = true;
   });
 
-  // subscribe callback should run during the await, before set() resolves.
-  await d.set('k', { $v: 1 });
-  expect(firedBeforeResolve).toBe(true);
+  // Do NOT await: a sync-in-body emit fires on this line; a deferred emit does not.
+  d.set('k', { $v: 1 });
+  expect(firedDuringCall).toBe(true);
 });
 
-test('del: self signal fires synchronously before del resolves', async () => {
+test('del: self signal fires synchronously DURING the del call (no await)', async () => {
   const d = memoryDriver();
-  await d.set('k', { $v: 1 });
-  let firedBeforeResolve = false;
+  await d.set('k', { $v: 1 }); // seed via a separate awaited call, not the one under test
+  let firedDuringCall = false;
   d.subscribe!('k', () => {
-    firedBeforeResolve = true;
+    firedDuringCall = true;
   });
 
-  await d.del('k');
-  expect(firedBeforeResolve).toBe(true);
-});
-
-// Stronger ordering lock: signal callback runs before any continuation chained
-// off the set() promise. This is the exact invariant the atom relies on.
-test('set: signal callback runs before chained then-continuation', async () => {
-  const d = memoryDriver();
-  const order: string[] = [];
-  d.subscribe!('k', () => order.push('signal'));
-
-  await d.set('k', { $v: 1 }).then(() => order.push('then'));
-
-  expect(order).toEqual(['signal', 'then']);
+  // Do NOT await: a sync-in-body emit fires on this line; a deferred emit does not.
+  d.del('k');
+  expect(firedDuringCall).toBe(true);
 });
