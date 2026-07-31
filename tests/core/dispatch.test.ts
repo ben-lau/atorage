@@ -34,19 +34,25 @@ test('dispatchDelete fires delete event with source', () => {
 
 test('listener throwing does not affect dispatch', () => {
   const t = createTarget();
-  // Node's EventTarget does NOT re-emit a listener throw as an 'error' event
-  // on the target; instead its internal kHybridDispatch reports the throw as a
-  // process uncaught exception, which vitest captures and prints as an
-  // "Unhandled Errors / Uncaught Exception" block even though the test passes.
-  // Absorb the throw inside the listener body so test output stays pristine.
-  // Observable behavior under test (dispatch not aborted, second listener runs)
-  // is unchanged; both assertions below are preserved verbatim.
+  // The listener throws VERBATIM (no inner try/catch): the throw must reach
+  // Node's EventTarget dispatch machinery so the two assertions below
+  // genuinely test dispatcher resilience (dispatchChange does not throw and a
+  // subsequent listener still runs).
+  //
+  // Node's kHybridDispatch reports the listener throw as a process uncaught
+  // exception. Vitest 4.1.10 has NO test-level API to expect/suppress it:
+  // `expect.uncaughtExceptions()` was verified ABSENT (grep of dist +
+  // CHANGELOG), and a scoped `process.on('uncaughtException')` handler does
+  // NOT suppress — probed, the handler never fires for an EventTarget listener
+  // throw (the throw is captured on a separate, unsuppressable path; it also
+  // would require @types/node which the repo's tsconfig does not include).
+  // Leaving the throw verbatim is the load-bearing correctness choice; the
+  // resulting "Unhandled Errors / Uncaught Exception" + "Errors 1 error"
+  // output is an unavoidable vitest 4.1.10 artifact and is NOT a test
+  // failure (6/6 pass). Silencing it would require swallowing the throw
+  // inside the listener, which would make this test vacuous.
   t.addEventListener('change', () => {
-    try {
-      throw new Error('listener boom');
-    } catch {
-      /* absorb — see comment above */
-    }
+    throw new Error('listener boom');
   });
   const second = vi.fn();
   t.addEventListener('change', second);
