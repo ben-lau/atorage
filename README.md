@@ -125,13 +125,13 @@ interface Atom<T> extends EventTarget {
 }
 ```
 
-| Method       | Description                                                                                                 |
-| ------------ | ----------------------------------------------------------------------------------------------------------- |
-| `get()`      | Read from driver through the plugin pipeline. Returns `undefined` for missing keys                          |
-| `set(value)` | Write to driver through the plugin pipeline. Dispatches `change` event on success                           |
-| `del()`      | Delete value. Dispatches `delete` event on success                                                          |
-| `has()`      | Check if value exists. Runs through the full pipeline -- TTL-expired keys return `false`                    |
-| `dispose()`  | Destroy the atom, clean up all subscriptions and resources. Subsequent operations throw `AtomDisposedError` |
+| Method       | Description                                                                                                      |
+| ------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `get()`      | Read from driver through the plugin pipeline. Returns `undefined` for missing keys                               |
+| `set(value)` | Write to driver through the plugin pipeline. Dispatches `change` event on success                                |
+| `del()`      | Delete value. Dispatches `delete` event on success                                                               |
+| `has()`      | Raw driver existence check — bypasses the plugin pipeline. For logical existence (e.g., TTL expiry), use `get()` |
+| `dispose()`  | Destroy the atom, clean up all subscriptions and resources. Subsequent operations throw `AtomDisposedError`      |
 
 ### Modifiers
 
@@ -700,9 +700,9 @@ Atoms automatically sync via driver signals when they share the same driver inst
 
 All functionality including the IndexedDB driver is self-implemented. Core logic is lightweight.
 
-### `has()` Reads the Full Value
+### `has()` Bypasses the Plugin Pipeline
 
-`has()` must traverse the plugin pipeline (TTL needs to check expiry), so it cannot simply check key existence at the driver level. This ensures semantic correctness.
+`has()` performs a raw driver-level existence check and does NOT traverse the plugin pipeline. This means TTL-expired keys still return `true` from `has()` (the data exists physically). For logical existence checks (e.g., accounting for TTL expiry), use `get()` which properly runs through the afterRead hook.
 
 ## Non-Goals
 
