@@ -39,34 +39,34 @@ Atorage 是**原子化的存储管理工具**：
 
 ## 4. 已定决策总表
 
-| # | 痛点 | 决策 | 治愈逻辑 |
-|---|---|---|---|
-| Q1 | 真相在哪 | driver 是真相，get 永远 I/O；peek 砍掉 | 存储库定位，非内存状态库 |
-| Q2 | refresh/writeback/isWriteback 耦合 | 协调外置出值管道 | driver 是真相，peer 收信号自己 get 读对值；迁移在读时发生 |
-| Q4a | driver 数组复杂 | `fallbackDriver` 独立 driver 吃掉降级 | atom 只见单 driver 接口 |
-| Q4b | sync/tabSync 全局池 | driver `subscribe` 信号统一覆盖同 tab 跨实例 + 跨 tab | 无 bus、无全局池、无 sync 中间件 |
-| Q4d | 跨实例锁无解 | 不提供，文档说明用外部锁 | 不假装保证原子性 |
-| Q6 | 中间件顺序 + context 耦合 | 钩子模型（实体生命周期）+ priority 自动排序 | 顺序被切片化消解，ctx 局部瘦 |
-| Q7 | update 反直觉 | 删除 | 孤岛下保证不了跨实例原子，留着是假装 |
-| Q8' | batch 反直觉 | 删除（连 silent 也删） | 孤岛下批量非事务，所有 set 都发事件 |
-| Q9 | undefined 语义过载 | get 返回 `T\|undefined`（undefined=不存在），set(undefined) 抛错 | 消除静默吞，单一语义 |
-| §1 | 钩子从实体出发 | 7 个生命周期钩子，全事件式，不为插件命名 | 钩子来自 atom 实体，不来自插件用途 |
-| §1 | 缓存放哪 | peek 砍掉；I/O 缓存做 driver 增强 `cache()` | 缓存单一归属 driver 层 |
-| §2 | fallback 形态 | 独立 driver + 版本号选最新 + 降级不切回 | 状态机简单，生命周期切换靠版本号 |
-| §2 | 跨 tab 信号 | driver 增强 `crossTab()`，opt-in | 基础 driver 不保证跨 tab |
-| §2 | 增强器表达 | `composeDriver(base, ...enhancers)` 扁平管道 | 解决嵌套丑 |
-| §3 | meta 耦合 | 按插件名命名空间隔离，ctx 暴露访问器 | 撞 key 消失，物理隔离 |
-| §3 | driver 版本号 | 保留 key `__driver`，和插件命名空间分开 | 两层版本语义不混 |
-| §4 | scope 定位 | namespace + cleaner 注册管理器，不耦合 driver | scope 管 atom 不碰 driver |
-| §4 | 错误模型 | 钩子抛错统一阻塞，非阻塞用 `ctx.reportError` | 两通道语义清晰 |
-| §4 | 事件可靠性 | set/del/external 必发，不丢不重，self 发起方忽略，载荷带 source | peek 砍后 change 是唯一同步源 |
-| §5 | 修饰器 | 保留 `withXxx` 修饰器风格 | 配置层也可组合 |
-| §5 | 命名规则 | `xxxDriver`=driver、`xxx()`=插件/增强器、`withXxx()`=修饰器 | 每类专属命名 |
-| §5 | 两类插件 | 保留值层 + driver 增强两种，导入路径区分；PluginPack/withPack 砍掉 | 无真实跨层能力，统一无收益反增复杂 |
-| 审阅 | composeDriver 顺序 | 顺序敏感不自动排序，用户自负 | enhancer 顺序本质是嵌套层次，非同层可排序 |
-| 审阅 | fallbackDriver.subscribe | self 信号跟 active driver，external 聚合全部子 driver，去重 | 降级切换后 self 源跟着切，external 始终全听 |
-| 审阅 | beforeRead 短路 | 默认不短路走 I/O；返回非 undefined 则短路（受控 escape hatch） | Q1 从绝对保证放宽为默认保证+插件可覆盖 |
-| 审阅 | ttl 过期事件 | 默认 lazy 不发事件；deleteOnExpire 选项主动清理+发 delete | 过期是读时判定，发 delete 会误导订阅者 |
+| #    | 痛点                               | 决策                                                               | 治愈逻辑                                                  |
+| ---- | ---------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------- |
+| Q1   | 真相在哪                           | driver 是真相，get 永远 I/O；peek 砍掉                             | 存储库定位，非内存状态库                                  |
+| Q2   | refresh/writeback/isWriteback 耦合 | 协调外置出值管道                                                   | driver 是真相，peer 收信号自己 get 读对值；迁移在读时发生 |
+| Q4a  | driver 数组复杂                    | `fallbackDriver` 独立 driver 吃掉降级                              | atom 只见单 driver 接口                                   |
+| Q4b  | sync/tabSync 全局池                | driver `subscribe` 信号统一覆盖同 tab 跨实例 + 跨 tab              | 无 bus、无全局池、无 sync 中间件                          |
+| Q4d  | 跨实例锁无解                       | 不提供，文档说明用外部锁                                           | 不假装保证原子性                                          |
+| Q6   | 中间件顺序 + context 耦合          | 钩子模型（实体生命周期）+ priority 自动排序                        | 顺序被切片化消解，ctx 局部瘦                              |
+| Q7   | update 反直觉                      | 删除                                                               | 孤岛下保证不了跨实例原子，留着是假装                      |
+| Q8'  | batch 反直觉                       | 删除（连 silent 也删）                                             | 孤岛下批量非事务，所有 set 都发事件                       |
+| Q9   | undefined 语义过载                 | get 返回 `T\|undefined`（undefined=不存在），set(undefined) 抛错   | 消除静默吞，单一语义                                      |
+| §1   | 钩子从实体出发                     | 7 个生命周期钩子，全事件式，不为插件命名                           | 钩子来自 atom 实体，不来自插件用途                        |
+| §1   | 缓存放哪                           | peek 砍掉；I/O 缓存做 driver 增强 `cache()`                        | 缓存单一归属 driver 层                                    |
+| §2   | fallback 形态                      | 独立 driver + 版本号选最新 + 降级不切回                            | 状态机简单，生命周期切换靠版本号                          |
+| §2   | 跨 tab 信号                        | driver 增强 `crossTab()`，opt-in                                   | 基础 driver 不保证跨 tab                                  |
+| §2   | 增强器表达                         | `composeDriver(base, ...enhancers)` 扁平管道                       | 解决嵌套丑                                                |
+| §3   | meta 耦合                          | 按插件名命名空间隔离，ctx 暴露访问器                               | 撞 key 消失，物理隔离                                     |
+| §3   | driver 版本号                      | 保留 key `__driver`，和插件命名空间分开                            | 两层版本语义不混                                          |
+| §4   | scope 定位                         | namespace + cleaner 注册管理器，不耦合 driver                      | scope 管 atom 不碰 driver                                 |
+| §4   | 错误模型                           | 钩子抛错统一阻塞，非阻塞用 `ctx.reportError`                       | 两通道语义清晰                                            |
+| §4   | 事件可靠性                         | set/del/external 必发，不丢不重，self 发起方忽略，载荷带 source    | peek 砍后 change 是唯一同步源                             |
+| §5   | 修饰器                             | 保留 `withXxx` 修饰器风格                                          | 配置层也可组合                                            |
+| §5   | 命名规则                           | `xxxDriver`=driver、`xxx()`=插件/增强器、`withXxx()`=修饰器        | 每类专属命名                                              |
+| §5   | 两类插件                           | 保留值层 + driver 增强两种，导入路径区分；PluginPack/withPack 砍掉 | 无真实跨层能力，统一无收益反增复杂                        |
+| 审阅 | composeDriver 顺序                 | 顺序敏感不自动排序，用户自负                                       | enhancer 顺序本质是嵌套层次，非同层可排序                 |
+| 审阅 | fallbackDriver.subscribe           | self 信号跟 active driver，external 聚合全部子 driver，去重        | 降级切换后 self 源跟着切，external 始终全听               |
+| 审阅 | beforeRead 短路                    | 默认不短路走 I/O；返回非 undefined 则短路（受控 escape hatch）     | Q1 从绝对保证放宽为默认保证+插件可覆盖                    |
+| 审阅 | ttl 过期事件                       | 默认 lazy 不发事件；deleteOnExpire 选项主动清理+发 delete          | 过期是读时判定，发 delete 会误导订阅者                    |
 
 ## 5. 架构总览
 
@@ -84,6 +84,7 @@ atom (值层, 孤岛)
 ```
 
 **两个正交增强轴**：
+
 - 值层（插件，管数据语义）——订阅 atom 钩子，priority 排序。
 - 存储层（driver 增强，管后端行为）——composeDriver 管道，嵌套包装。
 - 界限标准：**这个能力换一个 driver 还成不成立？** 成立→driver 增强（fallback 换 driver 仍成立）；不成立→值层插件（encrypt 换 driver 还是 encrypt）。
@@ -94,15 +95,15 @@ atom (值层, 孤岛)
 
 atom 实体的客观生命周期点：
 
-| 钩子 | 触发时机 | 载荷 | 能做什么 |
-|---|---|---|---|
-| `beforeWrite` | 收到值、落盘前 | `(value, ctx)` | 改值、校验抛错、调度延后 |
-| `afterWrite` | 落盘成功后 | `(value, ctx)` | 观察 |
-| `beforeRead` | 读 driver 前 | `(ctx)` | 默认只观察；**受控短路**：返回非 undefined 值则跳过 driver+afterRead |
-| `afterRead` | 读 driver 后、返回前 | `(raw, ctx)` | 改值、转换、迁移 |
-| `beforeDelete` | 删 driver 前 | `(ctx)` | 观察/拦截 |
-| `afterDelete` | 删 driver 后 | `(ctx)` | 观察 |
-| `onError` | 任意钩子/driver 抛错 | `(err, ctx)` | 观察/兜底 |
+| 钩子           | 触发时机             | 载荷           | 能做什么                                                             |
+| -------------- | -------------------- | -------------- | -------------------------------------------------------------------- |
+| `beforeWrite`  | 收到值、落盘前       | `(value, ctx)` | 改值、校验抛错、调度延后                                             |
+| `afterWrite`   | 落盘成功后           | `(value, ctx)` | 观察                                                                 |
+| `beforeRead`   | 读 driver 前         | `(ctx)`        | 默认只观察；**受控短路**：返回非 undefined 值则跳过 driver+afterRead |
+| `afterRead`    | 读 driver 后、返回前 | `(raw, ctx)`   | 改值、转换、迁移                                                     |
+| `beforeDelete` | 删 driver 前         | `(ctx)`        | 观察/拦截                                                            |
+| `afterDelete`  | 删 driver 后         | `(ctx)`        | 观察                                                                 |
+| `onError`      | 任意钩子/driver 抛错 | `(err, ctx)`   | 观察/兜底                                                            |
 
 **全事件式，不分两类。** 同钩子多插件按 `priority` 排序（默认 0）。
 
@@ -135,34 +136,36 @@ atom 实体的客观生命周期点：
 
 ```ts
 interface Driver {
-  get(key: string): Promise<Raw | undefined>
-  set(key: string, raw: Raw): Promise<void>
-  del(key: string): Promise<void>
-  has(key: string): Promise<boolean>
-  keys?(): Promise<string[]>
-  dispose?(): void
-  available?(): boolean | Promise<boolean>
-  subscribe?(key: string, fn: (signal: ChangeSignal) => void): () => void
+  get(key: string): Promise<Raw | undefined>;
+  set(key: string, raw: Raw): Promise<void>;
+  del(key: string): Promise<void>;
+  has(key: string): Promise<boolean>;
+  keys?(): Promise<string[]>;
+  dispose?(): void;
+  available?(): boolean | Promise<boolean>;
+  subscribe?(key: string, fn: (signal: ChangeSignal) => void): () => void;
 }
 
 interface ChangeSignal {
-  key: string
-  op: 'set' | 'del'
-  source: 'self' | 'external'   // 本进程发起 vs 外部写入
+  key: string;
+  op: 'set' | 'del';
+  source: 'self' | 'external'; // 本进程发起 vs 外部写入
 }
 ```
 
 **`source` 解决"自己 set 自己收到"**：
+
 - `self`：本进程 atom 调 set/del 触发。发起方 atom 忽略（已在 set 路径发过 change）；其他同 key atom 收到（跨实例通知）。
 - `external`：外部写入（别的 tab/进程）。所有订阅者收到（跨 tab 通知）。
 
 ### 7.2 fallbackDriver（独立 driver，非增强器）
 
 ```ts
-function fallbackDriver(drivers: Driver[]): Driver
+function fallbackDriver(drivers: Driver[]): Driver;
 ```
 
 **有状态独立 driver**，per-atom 实例化：
+
 - 内部维护 `activeDriver` 指针。
 - **降级后本次生命周期不切回**（dispose 或刷新才结束）。下次开页面重新初始化。
 - **初始化时遍历所有子 driver 取同 key 的版本号**（envelope `$m.__driver.ver`），选版本号最新的为 active driver，其余舍弃。无版本号视为 v0（最旧）。
@@ -184,7 +187,7 @@ fallbackDriver 实现 Driver 接口的 subscribe，按信号来源分别处理�
 ### 7.4 driver 增强（composeDriver + 增强）
 
 ```ts
-function composeDriver(base: Driver, ...enhancers: ((d: Driver) => Driver)[]): Driver
+function composeDriver(base: Driver, ...enhancers: ((d: Driver) => Driver)[]): Driver;
 ```
 
 扁平管道，从左到右 = 从基础到外层包装：
@@ -195,13 +198,14 @@ const store = composeDriver(
   retry(),
   cache(),
   crossTab('app-channel'),
-)
+);
 // 等价于 crossTab(cache(retry(fallbackDriver(...))))
 ```
 
 **顺序语义（顺序敏感，不自动排序）**：enhancer 的数组顺序即包装顺序，等价于函数嵌套。顺序敏感——`cache(retry(base))`（缓存命中不重试）≠ `retry(cache(base))`（重试后才缓存）。**用户自负顺序，系统不自动排序**（与值层插件的 priority 自动排序不同——driver 增强器的顺序本质是嵌套层次，不是同层可排序项）。
 
 内置增强（`atorage/drivers/enhancers`）：
+
 - `crossTab(channel)` —— 包装 driver，set/del 后向 BroadcastChannel 广播 `{key, op}`，监听 BC 转 external 信号。跨 tab 通知 opt-in。
 - `cache()` —— 包装 driver，I/O 缓存，driver 自己管失效。
 - `retry()` / `withQuotaGuard()` —— 未来扩展。
@@ -233,8 +237,8 @@ const store = composeDriver(
 
 ```ts
 interface NamespacedMeta {
-  get(): Record<string, unknown> | undefined
-  set(meta: Record<string, unknown>): void
+  get(): Record<string, unknown> | undefined;
+  set(meta: Record<string, unknown>): void;
 }
 ```
 
@@ -255,14 +259,14 @@ interface NamespacedMeta {
 ### 9.1 Scope
 
 ```ts
-function createScope(name: string, parent?: Scope): Scope
+function createScope(name: string, parent?: Scope): Scope;
 
 interface Scope {
-  name: string
-  prefix: string                      // 含父 scope 前缀
-  _register(cleaner: () => Promise<void>): () => void   // atom 注册 () => atom.del()
-  clear(): Promise<ClearResult>        // 调注册 cleaner（atom.del），不销毁 atom
-  dispose(options?: { destroyAtoms?: boolean }): void   // 注销 cleaner，可选销毁 atom
+  name: string;
+  prefix: string; // 含父 scope 前缀
+  _register(cleaner: () => Promise<void>): () => void; // atom 注册 () => atom.del()
+  clear(): Promise<ClearResult>; // 调注册 cleaner（atom.del），不销毁 atom
+  dispose(options?: { destroyAtoms?: boolean }): void; // 注销 cleaner，可选销毁 atom
 }
 ```
 
@@ -289,8 +293,8 @@ interface Scope {
 
 ```ts
 interface AtomChangeEventDetail<T> {
-  value: T | undefined
-  source: 'self' | 'external'
+  value: T | undefined;
+  source: 'self' | 'external';
 }
 ```
 
@@ -298,13 +302,13 @@ interface AtomChangeEventDetail<T> {
 
 ### 10.1 命名规则
 
-| 类别 | 命名规则 | 示例 |
-|---|---|---|
-| Driver（独立实现） | `xxxDriver` | `memoryDriver`, `fallbackDriver` |
-| Driver 增强 | `xxx`（纯名词工厂） | `crossTab(ch)`, `cache()`, `retry()` |
-| 值层插件 | `xxx`（纯名词工厂） | `ttl()`, `encrypt()`, `validate()` |
-| 修饰器 | `withXxx` | `withDriver()`, `withScope()`, `withPlugins()` |
-| driver 构造 | `composeDriver` | `composeDriver(base, ...enhancers)` |
+| 类别               | 命名规则            | 示例                                           |
+| ------------------ | ------------------- | ---------------------------------------------- |
+| Driver（独立实现） | `xxxDriver`         | `memoryDriver`, `fallbackDriver`               |
+| Driver 增强        | `xxx`（纯名词工厂） | `crossTab(ch)`, `cache()`, `retry()`           |
+| 值层插件           | `xxx`（纯名词工厂） | `ttl()`, `encrypt()`, `validate()`             |
+| 修饰器             | `withXxx`           | `withDriver()`, `withScope()`, `withPlugins()` |
+| driver 构造        | `composeDriver`     | `composeDriver(base, ...enhancers)`            |
 
 ### 10.2 完整 API 表面
 
@@ -411,13 +415,18 @@ interface AtomChangeEventDetail<T> {
 ### 10.3 用户使用示例
 
 ```ts
-import { atom, withDriver, withScope, withPlugins, createScope, defineAtom } from 'atorage'
-import { composeDriver, fallbackDriver, localStorageDriver, sessionStorageDriver } from 'atorage/drivers'
-import { crossTab, cache, retry } from 'atorage/drivers/enhancers'
-import { ttl, encrypt } from 'atorage/plugins'
+import { atom, withDriver, withScope, withPlugins, createScope, defineAtom } from 'atorage';
+import {
+  composeDriver,
+  fallbackDriver,
+  localStorageDriver,
+  sessionStorageDriver,
+} from 'atorage/drivers';
+import { crossTab, cache, retry } from 'atorage/drivers/enhancers';
+import { ttl, encrypt } from 'atorage/plugins';
 
 // 1. 基础
-const token = atom<string>('token', withDriver(localStorageDriver()))
+const token = atom<string>('token', withDriver(localStorageDriver()));
 
 // 2. driver 增强（composeDriver 扁平管道）
 const store = composeDriver(
@@ -425,28 +434,31 @@ const store = composeDriver(
   retry(),
   cache(),
   crossTab('app-channel'),
-)
+);
 
 // 3. scope + 值层插件
-const session = createScope('session')
-const secret = atom('secret',
+const session = createScope('session');
+const secret = atom(
+  'secret',
   withDriver(store),
   withScope(session),
   withPlugins(ttl({ days: 7 }), encrypt({ key })),
-)
+);
 
 // 4. defineAtom 预设
-const authAtom = defineAtom(withDriver(store), withScope(session), withPlugins(encrypt({ key })))
-const user = authAtom<{ id: string }>('user')
+const authAtom = defineAtom(withDriver(store), withScope(session), withPlugins(encrypt({ key })));
+const user = authAtom<{ id: string }>('user');
 
 // 5. computed 风格（peek 已砍，订阅 change 自维护）
-let cached: string | undefined
-token.addEventListener('change', e => { cached = e.detail.value })
-await token.get()  // 初始化
+let cached: string | undefined;
+token.addEventListener('change', (e) => {
+  cached = e.detail.value;
+});
+await token.get(); // 初始化
 
 // 6. scope 管理
-await session.clear()                              // 清数据，atom 存活
-session.dispose({ destroyAtoms: true })            // 注销 + 销毁 atom
+await session.clear(); // 清数据，atom 存活
+session.dispose({ destroyAtoms: true }); // 注销 + 销毁 atom
 ```
 
 ## 11. 删除清单

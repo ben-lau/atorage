@@ -645,7 +645,8 @@ describe('atom ctx side-effects (deleteSelf/writeSelf/deferWrite)', () => {
 
   it('deferWrite(ms) (from beforeWrite) schedules a delayed set', async () => {
     // debounce-style: beforeWrite calls ctx.deferWrite(ms). The current set's
-    // value is captured; ms later a set fires + change event.
+    // immediate driver write is SKIPPED (spec §9.4: "当前 set 不写 driver").
+    // After ms, a deferred set writes the driver and fires change.
     const calls: string[] = [];
     const debounce: AtomPlugin<string> = {
       name: 'debounce',
@@ -659,21 +660,20 @@ describe('atom ctx side-effects (deleteSelf/writeSelf/deferWrite)', () => {
     const changeListener = vi.fn();
     a.addEventListener('change', changeListener);
 
-    // The immediate set writes the driver and fires change (deferWrite only
-    // schedules an additional delayed write; short-circuiting the immediate
-    // write is the debounce plugin's job, not atom.ts's — spec §9.4).
+    // set triggers beforeWrite → deferWrite(50) → immediate write is skipped.
     await a.set('first');
     expect(calls).toEqual(['beforeWrite:first']);
-    expect(changeListener).toHaveBeenCalledOnce();
+    // Immediate write was skipped — no change event yet.
+    expect(changeListener).not.toHaveBeenCalled();
 
-    // Before ms elapses: no second write.
+    // Before ms elapses: still no write.
     await vi.advanceTimersByTimeAsync(49);
-    expect(changeListener).toHaveBeenCalledOnce();
+    expect(changeListener).not.toHaveBeenCalled();
 
     // At ms: the deferred set fires.
     await vi.advanceTimersByTimeAsync(1);
-    expect(changeListener).toHaveBeenCalledTimes(2);
-    const event = changeListener.mock.calls[1]![0] as CustomEvent;
+    expect(changeListener).toHaveBeenCalledOnce();
+    const event = changeListener.mock.calls[0]![0] as CustomEvent;
     expect(event.detail).toEqual({ value: 'first', source: 'self' });
     a.dispose();
   });
